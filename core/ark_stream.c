@@ -1,0 +1,640 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "ark_core.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/mman.h>
+#include <unistd.h>
+#define ARK_HAVE_MMAP 1
+#endif
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
+#define ARK_MEZO_EPS_F32 1e-3f
+#define ARK_ALIGN64(x) (((x) + 63u) & ~(size_t)63u)
+
+/* ------------------------------------------------------------------ */
+/* Utilities                                                           */
+/* ------------------------------------------------------------------ */
+
+double ark_now_sec(void)
+{
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+    return (double)time(NULL);
+}
+
+uint64_t ark_unix_time(void)
+{
+    return (uint64_t)time(NULL);
+}
+
+double ark_rss_mb(void)
+{
+#if defined(__linux__)
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "VmRSS:", 6) == 0) {
+                unsigned long kb = 0;
+                if (sscanf(line + 6, "%lu", &kb) == 1) {
+                    fclose(f);
+                    return (double)kb / 1024.0;
+                }
+            }
+        }
+        fclose(f);
+    }
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0)
+        return (double)ru.ru_maxrss / 1024.0;
+#elif defined(__APPLE__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0)
+        return (double)ru.ru_maxrss / (1024.0 * 1024.0);
+#endif
+    return 0.0;
+}
+
+void ark_madvise_drop(void *p, size_t n)
+{
+#if defined(ARK_HAVE_MMAP) && defined(MADV_DONTNEED)
+    if (!p || n == 0) return;
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) pg = 4096;
+    uintptr_t start = (uintptr_t)p;
+    uintptr_t end = start + n;
+    start &= ~((uintptr_t)pg - 1u);
+    end = (end + (uintptr_t)pg - 1u) & ~((uintptr_t)pg - 1u);
+    (void)madvise((void *)start, (size_t)(end - start), MADV_DONTNEED);
+#else
+    (void)p;
+    (void)n;
+#endif
+}
+
+size_t ark_tensor_rows(const ark_tensor_entry_t *t)
+{
+    return t->ndim >= 1 ? (size_t)t->dims[0] : 1u;
+}
+
+size_t ark_tensor_cols(const ark_tensor_entry_t *t)
+{
+    return t->ndim >= 2 ? (size_t)t->dims[1] : 1u;
+}
+
+ark_tensor_entry_t *ark_tensor_find(ark_model_t *m, const char *name)
+{
+    for (int i = 0; i < m->n_tensors; ++i)
+        if (strncmp(m->tensors[i].name, name, ARK_NAME_LEN) == 0)
+            return &m->tensors[i];
+    return NULL;
+}
+
+float *ark_tensor_f32(ark_model_t *m, ark_tensor_entry_t *t)
+{
+    if (!t || t->quant != ARK_Q_FP32) return NULL;
+    return (float *)(void *)(m->map + t->data_off);
+}
+
+/* ------------------------------------------------------------------ */
+/* Model open / close                                                  */
+/* ------------------------------------------------------------------ */
+
+int ark_model_open(ark_model_t *m, const char *path, int writable)
+{
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+    m->writable = writable;
+    snprintf(m->path, sizeof(m->path), "%s", path);
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fread(&m->hdr, sizeof(m->hdr), 1, f) != 1) { fclose(f); return -2; }
+    if (memcmp(m->hdr.magic, ARK_MAGIC, 8) != 0) { fclose(f); return -3; }
+    if (m->hdr.n_tensors > ARK_MAX_TENSORS) { fclose(f); return -4; }
+    m->n_tensors = (int)m->hdr.n_tensors;
+    if (fread(m->tensors, sizeof(ark_tensor_entry_t), (size_t)m->n_tensors, f) !=
+        (size_t)m->n_tensors) {
+        fclose(f);
+        return -5;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fclose(f);
+    if (sz <= 0) return -6;
+    m->map_size = (size_t)sz;
+
+#if defined(ARK_HAVE_MMAP)
+    int flags = writable ? O_RDWR : O_RDONLY;
+    m->fd = open(path, flags);
+    if (m->fd < 0) return -7;
+    int prot = PROT_READ | (writable ? PROT_WRITE : 0);
+    void *p = mmap(NULL, m->map_size, prot, MAP_SHARED, m->fd, 0);
+    if (p == MAP_FAILED) {
+        close(m->fd);
+        m->fd = -1;
+        return -8;
+    }
+    m->map = (uint8_t *)p;
+#else
+    m->map = (uint8_t *)malloc(m->map_size);
+    if (!m->map) return -8;
+    f = fopen(path, writable ? "r+b" : "rb");
+    if (!f) { free(m->map); m->map = NULL; return -7; }
+    if (fread(m->map, 1, m->map_size, f) != m->map_size) {
+        fclose(f);
+        free(m->map);
+        m->map = NULL;
+        return -8;
+    }
+    fclose(f);
+#endif
+    return 0;
+}
+
+void ark_model_close(ark_model_t *m)
+{
+    if (!m) return;
+    free(m->mm_buf[0]);
+    free(m->mm_buf[1]);
+    m->mm_buf[0] = m->mm_buf[1] = NULL;
+    m->mm_cap = 0;
+    if (!m->map) return;
+#if defined(ARK_HAVE_MMAP)
+    if (m->writable) msync(m->map, m->map_size, MS_SYNC);
+    munmap(m->map, m->map_size);
+    if (m->fd >= 0) close(m->fd);
+#else
+    if (m->writable) {
+        FILE *f = fopen(m->path, "r+b");
+        if (f) {
+            fwrite(m->map, 1, m->map_size, f);
+            fclose(f);
+        }
+    }
+    free(m->map);
+#endif
+    m->map = NULL;
+    m->fd = -1;
+}
+
+int ark_model_flush(ark_model_t *m)
+{
+    if (!m || !m->map) return -1;
+#if defined(ARK_HAVE_MMAP)
+    if (m->writable) return msync(m->map, m->map_size, MS_SYNC) == 0 ? 0 : -1;
+#endif
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Presets                                                             */
+/* ------------------------------------------------------------------ */
+
+int ark_preset_config(const char *name, ark_header_t *hdr)
+{
+    if (!name || !hdr) return -1;
+    if (strcmp(name, "tiny") == 0) {
+        hdr->d_model = 96; hdr->n_heads = 6; hdr->n_kv_heads = 2;
+        hdr->d_ff = 256; hdr->n_phys_layers = 2; hdr->n_loops_max = 4;
+    } else if (strcmp(name, "pocket") == 0) {
+        hdr->d_model = 1024; hdr->n_heads = 16; hdr->n_kv_heads = 4;
+        hdr->d_ff = 4096; hdr->n_phys_layers = 11; hdr->n_loops_max = 3;
+    } else if (strcmp(name, "potato") == 0) {
+        hdr->d_model = 1536; hdr->n_heads = 16; hdr->n_kv_heads = 4;
+        hdr->d_ff = 6144; hdr->n_phys_layers = 15; hdr->n_loops_max = 4;
+    } else if (strcmp(name, "deep") == 0) {
+        hdr->d_model = 2048; hdr->n_heads = 16; hdr->n_kv_heads = 4;
+        hdr->d_ff = 8192; hdr->n_phys_layers = 20; hdr->n_loops_max = 8;
+    } else {
+        return -2;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Model creation                                                      */
+/* ------------------------------------------------------------------ */
+
+static int add_tensor(ark_header_t *h, ark_tensor_entry_t *e, int *n,
+                      const char *name, uint32_t rows, uint32_t cols, uint32_t quant)
+{
+    if (*n >= ARK_MAX_TENSORS) return -1;
+    ark_tensor_entry_t *t = &e[*n];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, ARK_NAME_LEN, "%s", name);
+    t->ndim = 2;
+    t->dims[0] = rows;
+    t->dims[1] = cols;
+    t->quant = quant;
+    t->row_len = cols;
+    t->n_elem = (uint64_t)rows * (uint64_t)cols;
+    t->flags = 0;
+    (void)h;
+    (*n)++;
+    return 0;
+}
+
+static int build_tensor_spec(ark_header_t *h, ark_tensor_entry_t *e)
+{
+    int n = 0;
+    uint32_t d = h->d_model;
+    uint32_t dh = d / h->n_heads;
+    uint32_t kvw = h->n_kv_heads * dh;
+    uint32_t lr = h->lora_rank ? h->lora_rank : 4u;
+    uint32_t bulk = (h->flags & ARK_FLAG_FP32_ALL) ? ARK_Q_FP32
+                    : (h->quant == ARK_Q_INT4 ? ARK_Q_INT4 : ARK_Q_TERNARY);
+    uint32_t ioq = (h->flags & (ARK_FLAG_FP32_IO | ARK_FLAG_FP32_ALL)) ? ARK_Q_FP32 : bulk;
+
+    if (add_tensor(h, e, &n, "tok_emb", h->vocab_size, d, ioq) < 0) return -1;
+    if (add_tensor(h, e, &n, "lm_head", h->vocab_size, d, ioq) < 0) return -1;
+    if (add_tensor(h, e, &n, "final_norm", d, 1, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "step_emb", h->n_loops_max, d, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "step_gate", h->n_loops_max, d, ARK_Q_FP32) < 0) return -1;
+
+    for (uint32_t l = 0; l < h->n_phys_layers; ++l) {
+        char nm[ARK_NAME_LEN];
+#define ADD(fmt, r, c, q) do { \
+            snprintf(nm, sizeof(nm), fmt, l); \
+            if (add_tensor(h, e, &n, nm, (r), (c), (q)) < 0) return -1; \
+        } while (0)
+        ADD("b%u.attn_norm", d, 1, ARK_Q_FP32);
+        ADD("b%u.Wq", d, d, bulk);
+        ADD("b%u.Wk", kvw, d, bulk);
+        ADD("b%u.Wv", kvw, d, bulk);
+        ADD("b%u.Wo", d, d, bulk);
+        ADD("b%u.W1", h->d_ff, d, bulk);
+        ADD("b%u.W3", h->d_ff, d, bulk);
+        ADD("b%u.W2", d, h->d_ff, bulk);
+        ADD("b%u.mlp_norm", d, 1, ARK_Q_FP32);
+        ADD("b%u.out_norm", d, 1, ARK_Q_FP32);
+        ADD("b%u.out_gate", d, 1, ARK_Q_FP32);
+        ADD("b%u.router", h->n_kv_heads, d, ARK_Q_FP32);
+        ADD("b%u.router_bias", h->n_kv_heads, 1, ARK_Q_FP32);
+        ADD("b%u.forget", h->n_kv_heads, d, ARK_Q_FP32);
+        ADD("b%u.forget_bias", h->n_kv_heads, 1, ARK_Q_FP32);
+        ADD("b%u.depth", d, 1, ARK_Q_FP32);
+        ADD("b%u.depth_bias", 1, 1, ARK_Q_FP32);
+        ADD("b%u.qnorm", dh, 1, ARK_Q_FP32);
+        ADD("b%u.knorm", dh, 1, ARK_Q_FP32);
+        ADD("b%u.qnorm_lin", dh, 1, ARK_Q_FP32);
+        ADD("b%u.knorm_lin", dh, 1, ARK_Q_FP32);
+        ADD("b%u.loraAq", lr, d, ARK_Q_FP32);
+        ADD("b%u.loraBq", d, lr, ARK_Q_FP32);
+        ADD("b%u.loraAk", lr, d, ARK_Q_FP32);
+        ADD("b%u.loraBk", kvw, lr, ARK_Q_FP32);
+#undef ADD
+    }
+    return n;
+}
+
+static void init_f32_value(const char *name, float *v, size_t n, uint64_t *rng)
+{
+    float base = 0.0f;
+    int kind = 0; /* 0 random, 1 one, 2 zero */
+    if (strstr(name, "norm")) { base = 1.0f; kind = 1; }
+    else if (strstr(name, "router_bias")) { base = -0.6f; kind = 1; }
+    else if (strstr(name, "forget_bias")) { base = 2.0f; kind = 1; }
+    else if (strstr(name, "depth_bias")) { base = -2.0f; kind = 1; }
+    else if (strstr(name, "step_gate")) { kind = 2; }
+    else if (strstr(name, "loraB")) { kind = 2; }
+    else if (strstr(name, "out_gate")) { base = 0.7f; kind = 1; }
+    else if (strstr(name, "step_emb")) { base = 0.02f; }
+    else if (strstr(name, "router")) { base = 0.09f; }
+    else if (strstr(name, "forget") || strstr(name, "depth") ||
+             strstr(name, "loraA")) { base = 0.02f; }
+    else { base = 0.02f; }
+
+    for (size_t i = 0; i < n; ++i) {
+        if (kind == 1) v[i] = base;
+        else if (kind == 2) v[i] = 0.0f;
+        else {
+            uint64_t r = ark_splitmix64(*rng + i * 0x9E3779B97F4A7C15ULL);
+            *rng = r;
+            float u = (float)((r >> 11) & 0xFFFFFF) / (float)0x1000000;
+            v[i] = base * (u * 2.0f - 1.0f);
+        }
+    }
+}
+
+static void fill_quant_block(uint8_t *buf, size_t nrows, size_t cols, int quant,
+                             uint64_t *rng)
+{
+    size_t stride = ark_row_stride(quant, cols);
+    for (size_t r = 0; r < nrows; ++r) {
+        uint8_t *row = buf + r * stride;
+        memset(row, 0, stride);
+        for (size_t c = 0; c < cols; ++c) {
+            uint64_t x = ark_splitmix64(*rng);
+            *rng = x;
+            int code;
+            if (quant == ARK_Q_TERNARY) {
+                unsigned m = (unsigned)(x % 100u);
+                code = (m < 25u) ? -1 : ((m < 75u) ? 0 : 1);
+            } else {
+                code = (int)(x % 15u) - 7;
+            }
+            ark_pack_code(row, quant, c, code);
+        }
+    }
+}
+
+static int write_zeros(FILE *f, size_t n)
+{
+    static const uint8_t zeros[64] = {0};
+    while (n > 0) {
+        size_t k = n < sizeof(zeros) ? n : sizeof(zeros);
+        if (fwrite(zeros, 1, k, f) != k) return -1;
+        n -= k;
+    }
+    return 0;
+}
+
+int ark_model_create(const char *path, ark_header_t *hdr, int verbose)
+{
+    if (!hdr) return -1;
+    uint32_t dh = hdr->d_model / hdr->n_heads;
+    if (dh == 0 || hdr->d_model % hdr->n_heads != 0) return -2;
+    if (hdr->n_kv_heads == 0 || hdr->n_heads % hdr->n_kv_heads != 0) return -3;
+    if (hdr->vocab_size < 2 || hdr->n_phys_layers == 0) return -4;
+
+    memset(hdr->magic, 0, sizeof(hdr->magic));
+    memcpy(hdr->magic, ARK_MAGIC, 8);
+    hdr->version = 1;
+    if (hdr->lora_rank == 0) hdr->lora_rank = 4;
+    if (hdr->kl_samples == 0) hdr->kl_samples = 10;
+    if (hdr->retention_target <= 0.0f || hdr->retention_target >= 1.0f)
+        hdr->retention_target = 0.10f;
+    if (hdr->router_tau <= 0.0f || hdr->router_tau >= 1.0f)
+        hdr->router_tau = 0.5f;
+    if (hdr->lr <= 0.0f) hdr->lr = 0.02f;
+    if (hdr->budget_weight <= 0.0f) hdr->budget_weight = 1.0f;
+    if (hdr->kl_weight <= 0.0f) hdr->kl_weight = 0.05f;
+    if (hdr->budget_lambda <= 0.0f) hdr->budget_lambda = 0.1f;
+    if (hdr->n_loops_max == 0) hdr->n_loops_max = 1;
+    if (hdr->max_seq == 0) hdr->max_seq = 2048;
+    hdr->cur_loops = 1;
+    hdr->cur_ctx = 256;
+    hdr->created_unix = ark_unix_time();
+    if (hdr->rng_seed == 0) hdr->rng_seed = 1234567;
+
+    ark_tensor_entry_t entries[ARK_MAX_TENSORS];
+    int n = build_tensor_spec(hdr, entries);
+    if (n < 0) return -5;
+    hdr->n_tensors = (uint32_t)n;
+
+    /* Layout: header, entries, then packed data blocks, then scales. */
+    size_t off = sizeof(ark_header_t) + (size_t)n * sizeof(ark_tensor_entry_t);
+    off = ARK_ALIGN64(off);
+    for (int i = 0; i < n; ++i) {
+        size_t stride = ark_row_stride((int)entries[i].quant, entries[i].row_len);
+        entries[i].data_off = off;
+        entries[i].packed_bytes = (uint64_t)stride * entries[i].dims[0];
+        off += (size_t)entries[i].packed_bytes;
+        off = ARK_ALIGN64(off);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (entries[i].quant == ARK_Q_FP32) {
+            entries[i].scale_off = 0;
+            entries[i].scale_count = 0;
+        } else {
+            entries[i].scale_off = off;
+            entries[i].scale_count = entries[i].dims[0];
+            off += (size_t)entries[i].scale_count * sizeof(float);
+            off = ARK_ALIGN64(off);
+        }
+    }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) return -6;
+    if (fwrite(hdr, sizeof(*hdr), 1, f) != 1 ||
+        fwrite(entries, sizeof(ark_tensor_entry_t), (size_t)n, f) != (size_t)n) {
+        fclose(f);
+        return -7;
+    }
+    size_t pos = sizeof(*hdr) + (size_t)n * sizeof(ark_tensor_entry_t);
+    size_t first_data = (size_t)entries[0].data_off;
+    if (first_data > pos) { if (write_zeros(f, first_data - pos) < 0) { fclose(f); return -7; } pos = first_data; }
+
+    uint64_t rng = hdr->rng_seed ^ 0xD1B54A32D192ED03ULL;
+    uint8_t *block = NULL;
+    size_t block_rows = 64;
+
+    for (int i = 0; i < n; ++i) {
+        ark_tensor_entry_t *t = &entries[i];
+        if ((size_t)t->data_off > pos) {
+            if (write_zeros(f, (size_t)t->data_off - pos) < 0) { fclose(f); free(block); return -7; }
+            pos = (size_t)t->data_off;
+        }
+        size_t rows = t->dims[0];
+        size_t cols = t->dims[1];
+        if (t->quant == ARK_Q_FP32) {
+            size_t nf = rows * cols;
+            float *vals = (float *)malloc(nf * sizeof(float));
+            if (!vals) { fclose(f); free(block); return -8; }
+            init_f32_value(t->name, vals, nf, &rng);
+            if (fwrite(vals, sizeof(float), nf, f) != nf) {
+                free(vals); fclose(f); free(block); return -7;
+            }
+            free(vals);
+            pos += nf * sizeof(float);
+        } else {
+            size_t stride = ark_row_stride((int)t->quant, cols);
+            size_t br = rows < block_rows ? rows : block_rows;
+            block = (uint8_t *)realloc(block, br * stride);
+            if (!block) { fclose(f); return -8; }
+            for (size_t r0 = 0; r0 < rows; r0 += br) {
+                size_t nr = (rows - r0 < br) ? rows - r0 : br;
+                fill_quant_block(block, nr, cols, (int)t->quant, &rng);
+                if (fwrite(block, stride, nr, f) != nr) {
+                    fclose(f); free(block); return -7;
+                }
+                pos += nr * stride;
+            }
+            if (verbose && (i % 8) == 0)
+                printf("{\"event\":\"create_progress\",\"tensor\":\"%s\",\"index\":%d,\"total\":%d}\n",
+                       t->name, i + 1, n);
+        }
+        if ((size_t)t->data_off + t->packed_bytes > pos) {
+            /* nothing; keeps pos in sync if padding was skipped */
+        }
+    }
+    free(block);
+    block = NULL;
+
+    for (int i = 0; i < n; ++i) {
+        ark_tensor_entry_t *t = &entries[i];
+        if (t->quant == ARK_Q_FP32) continue;
+        if ((size_t)t->scale_off > pos) {
+            if (write_zeros(f, (size_t)t->scale_off - pos) < 0) { fclose(f); return -7; }
+            pos = (size_t)t->scale_off;
+        }
+        size_t rows = t->dims[0];
+        size_t cols = t->dims[1];
+        float *scales = (float *)malloc(rows * sizeof(float));
+        if (!scales) { fclose(f); return -8; }
+        float denom = sqrtf((float)(cols ? cols : 1u));
+        for (size_t r = 0; r < rows; ++r)
+            scales[r] = (t->quant == ARK_Q_INT4) ? (1.0f / (denom * 3.0f)) : (0.8f / denom);
+        if (fwrite(scales, sizeof(float), rows, f) != rows) {
+            free(scales); fclose(f); return -7;
+        }
+        free(scales);
+        pos += rows * sizeof(float);
+    }
+
+    fclose(f);
+    if (verbose)
+        printf("{\"event\":\"create_progress\",\"index\":%d,\"total\":%d,\"done\":true}\n", n, n);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tile list for MeZO                                                  */
+/* ------------------------------------------------------------------ */
+
+int ark_tiles_build(ark_model_t *m, size_t tile_bytes, ark_tile_list_t *out)
+{
+    if (!m || !out) return -1;
+    out->v = NULL;
+    out->n = 0;
+    size_t cap = 0;
+    for (int i = 0; i < m->n_tensors; ++i) {
+        ark_tensor_entry_t *t = &m->tensors[i];
+        size_t rows = ark_tensor_rows(t);
+        size_t cols = ark_tensor_cols(t);
+        size_t stride = ark_row_stride((int)t->quant, cols);
+        size_t tr = stride ? (tile_bytes / stride) : rows;
+        if (tr == 0) tr = 1;
+        for (size_t r0 = 0; r0 < rows; r0 += tr) {
+            size_t nr = (rows - r0 < tr) ? rows - r0 : tr;
+            if (out->n == cap) {
+                size_t nc = cap ? cap * 2u : 64u;
+                ark_tile_ref_t *nv = (ark_tile_ref_t *)realloc(out->v, nc * sizeof(*nv));
+                if (!nv) { free(out->v); out->v = NULL; out->n = 0; return -2; }
+                out->v = nv;
+                cap = nc;
+            }
+            out->v[out->n].tensor = i;
+            out->v[out->n].row_start = (uint32_t)r0;
+            out->v[out->n].row_count = (uint32_t)nr;
+            out->n++;
+        }
+    }
+    return 0;
+}
+
+void ark_tiles_free(ark_tile_list_t *tl)
+{
+    if (!tl) return;
+    free(tl->v);
+    tl->v = NULL;
+    tl->n = 0;
+}
+
+static uint64_t tile_id_of(const ark_tile_ref_t *r)
+{
+    return (uint64_t)r->tensor * 1000003ULL + (uint64_t)r->row_start;
+}
+
+int ark_tile_shift(ark_model_t *m, const ark_tile_ref_t *r, int mult,
+                   uint64_t seed, uint64_t step)
+{
+    if (!m || !r) return -1;
+    ark_tensor_entry_t *t = &m->tensors[r->tensor];
+    size_t cols = ark_tensor_cols(t);
+    size_t stride = ark_row_stride((int)t->quant, cols);
+    uint64_t tid = tile_id_of(r);
+
+    if (t->quant == ARK_Q_FP32) {
+        float *base = (float *)(void *)(m->map + t->data_off + (size_t)r->row_start * stride);
+        size_t n = (size_t)r->row_count * cols;
+        for (size_t i = 0; i < n; ++i) {
+            int s = ark_sign_at(seed, step, tid, i);
+            base[i] += (float)mult * ARK_MEZO_EPS_F32 * (float)s;
+        }
+        return 0;
+    }
+
+    int lo = ark_code_min((int)t->quant);
+    int hi = ark_code_max((int)t->quant);
+    for (uint32_t rr = 0; rr < r->row_count; ++rr) {
+        size_t row = (size_t)r->row_start + rr;
+        uint8_t *rp = m->map + t->data_off + row * stride;
+        for (size_t c = 0; c < cols; ++c) {
+            int s = ark_z_at(seed, step, tid, (uint64_t)rr * cols + c, 1);
+            if (s == 0) continue;
+            int code = ark_unpack_code(rp, (int)t->quant, c);
+            code += mult * s;
+            if (code < lo) code = lo;
+            if (code > hi) code = hi;
+            ark_pack_code(rp, (int)t->quant, c, code);
+        }
+    }
+    return 0;
+}
+
+int ark_tile_finish(ark_model_t *m, const ark_tile_ref_t *r, float lr,
+                    uint64_t seed, uint64_t step, float dloss)
+{
+    if (!m || !r) return -1;
+    ark_tensor_entry_t *t = &m->tensors[r->tensor];
+    size_t cols = ark_tensor_cols(t);
+    size_t stride = ark_row_stride((int)t->quant, cols);
+    uint64_t tid = tile_id_of(r);
+
+    if (t->quant == ARK_Q_FP32) {
+        float *base = (float *)(void *)(m->map + t->data_off + (size_t)r->row_start * stride);
+        size_t n = (size_t)r->row_count * cols;
+        float g = dloss / (2.0f * ARK_MEZO_EPS_F32);
+        if (g > 5.0f) g = 5.0f;
+        if (g < -5.0f) g = -5.0f;
+        for (size_t i = 0; i < n; ++i) {
+            int s = ark_sign_at(seed, step, tid, i);
+            float z = (float)s;
+            base[i] += ARK_MEZO_EPS_F32 * z;      /* revert */
+            base[i] -= lr * g * z;                /* MeZO update */
+            if (base[i] > 8.0f) base[i] = 8.0f;
+            if (base[i] < -8.0f) base[i] = -8.0f;
+        }
+        return 0;
+    }
+
+    int lo = ark_code_min((int)t->quant);
+    int hi = ark_code_max((int)t->quant);
+    int gsign = 0;
+    if (dloss > 1e-7f) gsign = -1;       /* decrease code along z */
+    else if (dloss < -1e-7f) gsign = 1;  /* increase code along z */
+    uint64_t prob = (uint64_t)((lr > 0.0f ? lr : 0.0f) * 10000.0f);
+    if (prob > 10000u) prob = 10000u;
+    for (uint32_t rr = 0; rr < r->row_count; ++rr) {
+        size_t row = (size_t)r->row_start + rr;
+        uint8_t *rp = m->map + t->data_off + row * stride;
+        for (size_t c = 0; c < cols; ++c) {
+            int s = ark_z_at(seed, step, tid, (uint64_t)rr * cols + c, 1);
+            if (s == 0) continue;
+            int code = ark_unpack_code(rp, (int)t->quant, c);
+            code += s;              /* revert to base */
+            if (prob >= 10000u ||
+                (ark_splitmix64((uint64_t)rr * cols + c + tid) % 10000u) < prob)
+                code += gsign * s;  /* sign-SGD on the quantized code */
+            if (code < lo) code = lo;
+            if (code > hi) code = hi;
+            ark_pack_code(rp, (int)t->quant, c, code);
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,9 @@
+bin/arkforge-core
+__pycache__/
+*.py[cod]
+.arkforge/
+models/
+*.arkmodel
+*.bin
+.agent_tmp/
+.DS_Store

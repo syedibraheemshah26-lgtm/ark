@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07090f">
+<title>ArkForge — Attention Routing Kernels</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="bg-grid"></div>
+<div class="bg-glow"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo"><span>Λ</span></div>
+    <div class="brand-text">
+      <h1>ARKFORGE</h1>
+      <p>Attention Routing Kernels</p>
+    </div>
+  </div>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="train">Train</button>
+    <button class="tab" data-tab="models">Models <span class="count" id="modelCount">0</span></button>
+    <button class="tab" data-tab="chat">Playground</button>
+    <button class="tab" data-tab="about">About</button>
+  </nav>
+
+  <div class="topstats">
+    <span class="pill" id="corePill"><i class="dot"></i> core</span>
+    <span class="pill mono" id="ramPill">RAM —</span>
+    <span class="pill mono" id="loopPill">1× depth</span>
+  </div>
+</header>
+
+<main>
+  <!-- ============================= TRAIN ============================= -->
+  <section class="tab-panel active" id="tab-train">
+    <div class="hero">
+      <div>
+        <p class="eyebrow">SPACE-FOLDED TRAINING</p>
+        <h2>Train a billion-parameter <em>virtual</em> model on a potato.</h2>
+        <p class="lede">Ark routes each token to a KV cache or a recurrent state, folds layers vertically, and streams 1.58-bit weights from disk. No GPU. No PyTorch. No 10× optimizer state.</p>
+      </div>
+      <div class="hero-metrics">
+        <div><b id="heroRam">—</b><span>engine RAM</span></div>
+        <div><b>10%</b><span>KV retained</span></div>
+        <div><b>8×</b><span>max folding</span></div>
+      </div>
+    </div>
+
+    <div class="train-layout">
+      <!-- Creator -->
+      <div class="panel create-panel">
+        <div class="panel-head">
+          <div><span class="step-no">01</span><h3>Create a model</h3></div>
+          <span class="hint">pick a preset or go custom</span>
+        </div>
+
+        <div class="presets" id="presets"></div>
+
+        <details class="advanced" id="customBox">
+          <summary>Custom mode <span>physical dimensions, loops, context</span></summary>
+          <div class="adv-grid">
+            <label>d_model<input type="number" id="cD" value="96" min="32" step="16"></label>
+            <label>heads<input type="number" id="cH" value="6" min="1" step="1"></label>
+            <label>KV heads<input type="number" id="cKV" value="2" min="1" step="1"></label>
+            <label>FFN width<input type="number" id="cFF" value="256" min="32" step="16"></label>
+            <label>physical layers<input type="number" id="cL" value="2" min="1" step="1"></label>
+            <label>max loops<input type="number" id="cK" value="4" min="1" step="1"></label>
+            <label>max seq<input type="number" id="cSeq" value="512" min="64" step="64"></label>
+            <label>vocab target<input type="number" id="cVocab" value="512" min="256" step="64"></label>
+          </div>
+          <p class="tiny-note">Custom models are created in FP32 so the tiny demo can actually learn with MeZO. Presets use ternary / int4 storage.</p>
+        </details>
+
+        <details class="advanced" id="trainOpts">
+          <summary>Training schedule <span>MeZO steps, context, unfolding</span></summary>
+          <div class="adv-grid">
+            <label>steps<input type="number" id="tSteps" value="300" min="1" step="1"></label>
+            <label>context<input type="number" id="tCtx" value="64" min="8" step="8"></label>
+            <label>start loops<input type="number" id="tLoops" value="1" min="1" step="1"></label>
+            <label>batch<input type="number" id="tBatch" value="4" min="1" step="1"></label>
+            <label>learning rate<input type="number" id="tLr" value="0.0005" min="0.00001" step="0.0001"></label>
+            <label>stage steps<input type="number" id="tStage" value="100" min="1" step="1"></label>
+            <label class="check-label">unfold curriculum
+              <span class="check"><input type="checkbox" id="tCurriculum"> <span>1→2→4→8 loops</span></span>
+            </label>
+          </div>
+        </details>
+
+        <div class="dataset">
+          <div class="dataset-head">
+            <div><span class="step-no">02</span><h3>Feed it text</h3></div>
+            <span class="hint" id="charCount">0 chars</span>
+          </div>
+          <div class="dropzone" id="dropzone">
+            <input type="file" id="fileInput" accept=".txt,.md,.jsonl" multiple hidden>
+            <div class="drop-icon">↓</div>
+            <p><b>Drop</b> .txt, .md or .jsonl here</p>
+            <span>or <button class="link" id="browseBtn" type="button">browse files</button></span>
+          </div>
+          <textarea id="datasetText" placeholder="Paste raw text here, or load the built-in starter corpus…" spellcheck="false"></textarea>
+          <div class="row-btns">
+            <button class="btn ghost" id="starterBtn" type="button">Load starter corpus</button>
+            <button class="btn ghost" id="clearDataBtn" type="button">Clear</button>
+            <span class="file-tags" id="fileTags"></span>
+          </div>
+        </div>
+
+        <div class="create-foot">
+          <label class="name-field">Model name
+            <input type="text" id="modelName" maxlength="60" placeholder="My folded model">
+          </label>
+          <button class="btn primary big" id="createBtn" type="button">
+            <span class="btn-label">Create &amp; Start Training</span>
+            <span class="spinner" hidden></span>
+          </button>
+        </div>
+        <p class="tiny-note">The engine writes a flat <code>.arkmodel</code> file, mmaps it, and streams 2 MB tiles. Nothing is uploaded.</p>
+      </div>
+
+      <!-- Live training -->
+      <div class="panel live-panel">
+        <div class="panel-head">
+          <div><span class="step-no">03</span><h3>Live forge</h3></div>
+          <span class="status-badge" id="liveStatus">idle</span>
+        </div>
+
+        <div class="run-title">
+          <div>
+            <h4 id="runName">No active run</h4>
+            <p id="runSub">Create a model to begin.</p>
+          </div>
+          <div class="run-controls">
+            <button class="icon-btn" id="pauseBtn" title="Pause" disabled>❚❚</button>
+            <button class="icon-btn" id="resumeBtn" title="Resume" disabled>▶</button>
+            <button class="icon-btn danger" id="stopBtn" title="Stop" disabled>■</button>
+          </div>
+        </div>
+
+        <div class="progress"><div class="progress-fill" id="progressFill"></div></div>
+        <div class="progress-meta"><span id="stepLabel">step 0</span><span id="progressPct">0%</span></div>
+
+        <div class="metric-grid">
+          <div class="metric"><label>Loss</label><b id="mLoss">—</b><span id="mPpl">perplexity —</span></div>
+          <div class="metric"><label>Throughput</label><b id="mTok">—</b><span id="mSteps">— steps/s</span></div>
+          <div class="metric"><label>Engine RAM</label><b id="mRam">—</b><span id="mDisk">disk —</span><span id="mCpu">cpu —</span></div>
+          <div class="metric"><label>Retention</label><b id="mRet">—</b><span id="mLambda">λ budget —</span></div>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-head"><span>Loss &amp; perplexity</span><span class="mono" id="lossLast">—</span></div>
+          <svg id="lossChart" viewBox="0 0 620 190" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="lossGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#38e8ff" stop-opacity=".35"/>
+                <stop offset="100%" stop-color="#38e8ff" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <g class="chart-grid"></g>
+            <path id="lossArea" fill="url(#lossGrad)"></path>
+            <path id="lossPath" fill="none" stroke="#38e8ff" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"></path>
+            <circle id="lossDot" r="4" fill="#38e8ff"></circle>
+          </svg>
+        </div>
+
+        <div class="chart-row">
+          <div class="chart-card small">
+            <div class="chart-head"><span>Speed</span><span class="mono" id="speedLast">—</span></div>
+            <svg id="speedChart" viewBox="0 0 300 130" preserveAspectRatio="none">
+              <g class="chart-grid"></g>
+              <path id="speedPath" fill="none" stroke="#8b5cf6" stroke-width="2.2"></path>
+            </svg>
+          </div>
+          <div class="chart-card small">
+            <div class="chart-head"><span>RAM / disk</span><span class="mono" id="ramLast">—</span></div>
+            <svg id="ramChart" viewBox="0 0 300 130" preserveAspectRatio="none">
+              <g class="chart-grid"></g>
+              <path id="ramPath" fill="none" stroke="#3ddc97" stroke-width="2.2"></path>
+              <path id="diskPath" fill="none" stroke="#ff9f43" stroke-width="2.2" stroke-dasharray="5 4"></path>
+            </svg>
+          </div>
+        </div>
+
+        <div class="ark-strip">
+          <div class="gauge-wrap">
+            <svg class="gauge" viewBox="0 0 120 120">
+              <circle cx="60" cy="60" r="48" class="gauge-bg"></circle>
+              <circle cx="60" cy="60" r="48" class="gauge-fg" id="retGauge"></circle>
+            </svg>
+            <div class="gauge-label"><b id="gaugeVal">10%</b><span>KV kept</span></div>
+          </div>
+          <div class="ark-facts">
+            <div><label>Recurrent compression</label><b id="compression">1 : 9</b></div>
+            <div><label>Unfolded depth</label>
+              <div class="ladder" id="loopLadder">
+                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span>
+              </div>
+            </div>
+            <div><label>Context window</label><b id="ctxVal">—</b></div>
+          </div>
+        </div>
+
+        <div class="log" id="runLog"><div class="log-empty">Telemetry will stream here.</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================= MODELS ============================= -->
+  <section class="tab-panel" id="tab-models">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">MODEL ZOO</p>
+        <h2>Everything you have forged</h2>
+      </div>
+      <div class="filters" id="modelFilters">
+        <button class="chip active" data-filter="all">All</button>
+        <button class="chip" data-filter="training">Training</button>
+        <button class="chip" data-filter="completed">Completed</button>
+      </div>
+    </div>
+    <div class="model-grid" id="modelGrid"></div>
+    <div class="empty" id="modelEmpty" hidden>
+      <div class="empty-mark">Λ</div>
+      <h3>No models yet</h3>
+      <p>Go to Train, pick Instant Demo, and press Create &amp; Start Training.</p>
+      <button class="btn primary" data-goto="train">Start a model</button>
+    </div>
+  </section>
+
+  <!-- ============================= CHAT ============================= -->
+  <section class="tab-panel" id="tab-chat">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">PLAYGROUND</p>
+        <h2>Chat &amp; inspect the router</h2>
+      </div>
+      <label class="toggle">
+        <input type="checkbox" id="xrayToggle" checked>
+        <span class="track"></span>
+        <span>Live Ark X-Ray</span>
+      </label>
+    </div>
+
+    <div class="chat-layout">
+      <div class="panel chat-panel">
+        <div class="chat-controls">
+          <label>Model<select id="chatModel"></select></label>
+          <label>Max tokens<input type="number" id="chatMax" value="48" min="1" max="512"></label>
+          <label>Temperature<input type="range" id="chatTemp" min="0.1" max="1.8" step="0.1" value="0.6"><output id="chatTempOut">0.6</output></label>
+          <label>Top-k<input type="range" id="chatTopK" min="1" max="200" step="1" value="20"><output id="chatTopKOut">20</output></label>
+        </div>
+
+        <div class="prompt-box">
+          <textarea id="chatPrompt" placeholder="Ask your model something. It was trained on your text, so keep prompts close to that style." spellcheck="false">The lantern keeper</textarea>
+          <div class="prompt-foot">
+            <div class="examples">
+              <button class="chip" data-example="The lantern keeper">continue a story</button>
+              <button class="chip" data-example="If it is raining, then">logic</button>
+              <button class="chip" data-example="A map does not have to">explain</button>
+            </div>
+            <button class="btn primary" id="sendBtn" type="button">Generate</button>
+          </div>
+        </div>
+
+        <div class="response" id="response">
+          <div class="response-empty">Select a model and generate. The X-Ray view highlights which prompt tokens the router kept in the exact KV cache (cyan) versus folded into the recurrent state (orange).</div>
+        </div>
+      </div>
+
+      <aside class="panel xray-panel">
+        <div class="panel-head"><h3>Ark X-Ray</h3><span class="hint">write-time routing</span></div>
+        <p class="tiny-note">Each prompt token is routed in every physical layer and KV group. Cyan = retained everywhere for exponential attention. Green/cyan blend = retained in some groups. Orange = folded into the fixed-size recurrent state.</p>
+        <div class="legend">
+          <span><i class="swatch cyan"></i> r<sub>t</sub> = 1 · KV cache</span>
+          <span><i class="swatch orange"></i> r<sub>t</sub> = 0 · recurrent</span>
+          <span><i class="swatch mixed"></i> partial</span>
+        </div>
+        <div class="xray-prompt" id="xrayPrompt"><span class="muted">No prompt yet.</span></div>
+        <div class="xray-stats">
+          <div><label>Retained</label><b id="xRetained">—</b></div>
+          <div><label>Folded</label><b id="xFolded">—</b></div>
+          <div><label>Loops</label><b id="xLoops">—</b></div>
+          <div><label>Engine RAM</label><b id="xRam">—</b></div>
+        </div>
+        <div class="xray-note" id="xrayNote"></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============================= ABOUT ============================= -->
+  <section class="tab-panel" id="tab-about">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">UNDER THE HOOD</p>
+        <h2>Four systems, one tiny binary</h2>
+      </div>
+      <a class="btn ghost" href="/docs/Ark.pdf" target="_blank" rel="noopener">Read the Ark paper</a>
+    </div>
+
+    <div class="about-grid">
+      <article class="about-card">
+        <span class="about-no">01</span>
+        <h3>Attention Routing Kernels</h3>
+        <p>A per-token router sends each entry to exactly one memory. Retained tokens stay in a packed KV cache and use the exponential kernel. The rest fold into a fixed-size recurrent state through the non-negative 1+ELU feature map. Both branches share a learned decay and one normalizer.</p>
+        <div class="code-line">p<sub>t</sub> = σ(W<sub>R</sub>x<sub>t</sub>) · r<sub>t</sub> = [p<sub>t</sub> &gt; τ]</div>
+      </article>
+      <article class="about-card">
+        <span class="about-no">02</span>
+        <h3>Vertical Space Folding</h3>
+        <p>Only L physical blocks live on disk. Token states loop through them K times, with tiny per-loop step embeddings and gates. A per-layer depth router lets easy tokens exit early, so only hard tokens pay for the full virtual stack.</p>
+        <div class="code-line">L<sub>phys</sub> = 16 · K = 8 → 128 virtual layers</div>
+      </article>
+      <article class="about-card">
+        <span class="about-no">03</span>
+        <h3>Chocolate Drip Streaming</h3>
+        <p>Weights are packed as 1.58-bit ternary (5 per byte) or 4-bit ints. The engine mmaps a flat .arkmodel file and streams 2 MB tiles through a ping-pong double buffer, dropping pages with madvise so RSS stays flat.</p>
+        <div class="code-line">10B virtual ≈ 1.25B physical × 1.58 bit ≈ 250 MB</div>
+      </article>
+      <article class="about-card">
+        <span class="about-no">04</span>
+        <h3>Forward-Only MeZO</h3>
+        <p>No backward graph, no AdamW state. A deterministic RNG perturbs the active weight tiles by ±ε, two forward passes measure ΔL, and the scalar estimate is applied directly to disk. Router distillation adds a sampled-query KL loss with |Q| = 10.</p>
+        <div class="code-line">θ ← θ − lr · (L(θ+εz) − L(θ−εz)) / (2ε) · z</div>
+      </article>
+    </div>
+
+    <div class="panel about-bottom">
+      <div>
+        <h3>Two commands, zero dependencies</h3>
+        <pre class="terminal">$ bash install.sh
+$ arkforge</pre>
+        <p class="tiny-note">Linux · macOS · Windows (WSL/MSYS2) · Android Termux. The server is Python standard library only. The engine is portable C11.</p>
+      </div>
+      <div>
+        <h3>Honest limits</h3>
+        <ul class="limits">
+          <li>MeZO is sample-inefficient; tiny models need a few hundred steps to show a clear loss drop.</li>
+          <li>Large presets are real on-disk models, but CPU training them is slow. Start with Instant Demo.</li>
+          <li>Quantized training uses coarse sign updates; FP32 custom models use smooth MeZO updates.</li>
+          <li>This is a research playground, not a production LLM.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>ArkForge 1.0 · portable C11 · stdlib Python</span>
+  <span class="mono">Attention Routing Kernels · arXiv 2612.06276</span>
+</footer>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

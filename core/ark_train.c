@@ -1,0 +1,673 @@
+#include "ark_core.h"
+
+#include <float.h>
+
+/* ------------------------------------------------------------------ */
+/* Allocation                                                          */
+/* ------------------------------------------------------------------ */
+
+static float *falloc(size_t n)
+{
+    if (n == 0) n = 1;
+    return (float *)calloc(n, sizeof(float));
+}
+
+static ark_tensor_entry_t *tfind(ark_model_t *m, const char *fmt, int l)
+{
+    char nm[ARK_NAME_LEN];
+    snprintf(nm, sizeof(nm), fmt, l);
+    return ark_tensor_find(m, nm);
+}
+
+static int kv_reserve(ark_kv_t *kv, int need, int dh)
+{
+    if (need <= kv->cap) return 0;
+    int nc = kv->cap > 0 ? kv->cap : 16;
+    while (nc < need) nc *= 2;
+    float *nk = (float *)realloc(kv->k, (size_t)nc * (size_t)dh * sizeof(float));
+    if (!nk) return -1;
+    kv->k = nk;
+    float *nv = (float *)realloc(kv->v, (size_t)nc * (size_t)dh * sizeof(float));
+    if (!nv) return -1;
+    kv->v = nv;
+    float *nl = (float *)realloc(kv->lpos, (size_t)nc * sizeof(float));
+    if (!nl) return -1;
+    kv->lpos = nl;
+    int *np = (int *)realloc(kv->pos, (size_t)nc * sizeof(int));
+    if (!np) return -1;
+    kv->pos = np;
+    kv->cap = nc;
+    return 0;
+}
+
+ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
+{
+    if (!m) return NULL;
+    ark_fwd_t *f = (ark_fwd_t *)calloc(1, sizeof(*f));
+    if (!f) return NULL;
+
+    f->K = (int)m->hdr.n_loops_max;
+    f->K_max = f->K;
+    f->L = (int)m->hdr.n_phys_layers;
+    f->KH = (int)m->hdr.n_kv_heads;
+    f->H = (int)m->hdr.n_heads;
+    f->dh = f->H ? (int)m->hdr.d_model / f->H : 0;
+    f->d = (int)m->hdr.d_model;
+    f->ff = (int)m->hdr.d_ff;
+    f->vocab = (int)m->hdr.vocab_size;
+    f->ctx = max_ctx > 0 ? max_ctx : (int)m->hdr.max_seq;
+    f->ctx_max = f->ctx;
+    f->kl_on = kl_on;
+    f->kl_cap = f->ctx < 512 ? f->ctx : 512;
+    f->kl_T = f->kl_cap;
+    f->kl_Q = (int)m->hdr.kl_samples;
+    f->kl_layers = f->L;
+
+    size_t nstate = (size_t)f->K * (size_t)f->L * (size_t)f->KH;
+    f->S = falloc(nstate * (size_t)f->dh * (size_t)f->dh);
+    f->z = falloc(nstate * (size_t)f->dh);
+    f->logf = falloc(nstate);
+    f->kv = (ark_kv_t *)calloc(nstate ? nstate : 1u, sizeof(ark_kv_t));
+
+    f->x = falloc((size_t)f->d);
+    f->h = falloc((size_t)f->d);
+    f->q = falloc((size_t)f->d);
+    f->k = falloc((size_t)f->KH * (size_t)f->dh);
+    f->v = falloc((size_t)f->KH * (size_t)f->dh);
+    f->qlin = falloc((size_t)f->d);
+    f->klin = falloc((size_t)f->KH * (size_t)f->dh);
+    f->attn = falloc((size_t)f->d);
+    f->tmp = falloc((size_t)f->d);
+    f->ff1 = falloc((size_t)f->ff);
+    f->ff3 = falloc((size_t)f->ff);
+    f->logits = falloc((size_t)f->vocab);
+    f->qexp = falloc((size_t)f->d);
+    f->kexp = falloc((size_t)f->KH * (size_t)f->dh);
+    f->qphi = falloc((size_t)f->d);
+    f->kphi = falloc((size_t)f->KH * (size_t)f->dh);
+    f->num_lin = falloc((size_t)f->dh);
+    f->num_exp = falloc((size_t)f->dh);
+    f->lora_tmp = falloc((size_t)(m->hdr.lora_rank ? m->hdr.lora_rank : 4u));
+    f->lora_q = falloc((size_t)f->d);
+    f->lora_k = falloc((size_t)f->KH * (size_t)f->dh);
+
+    if (kl_on && f->kl_Q > 0) {
+        size_t T = (size_t)f->kl_cap;
+        size_t Q = (size_t)f->kl_Q;
+        size_t H = (size_t)f->H;
+        size_t KH = (size_t)f->KH;
+        size_t dh = (size_t)f->dh;
+        f->kl_sample_pos = (int *)calloc(Q, sizeof(int));
+        f->kl_kexp = falloc((size_t)f->L * T * KH * dh);
+        f->kl_klin = falloc((size_t)f->L * T * KH * dh);
+        f->kl_v = falloc((size_t)f->L * T * KH * dh);
+        f->kl_p = falloc((size_t)f->L * T * KH);
+        f->kl_r = falloc((size_t)f->L * T * KH);
+        f->kl_logf = falloc((size_t)f->L * T * KH);
+        f->kl_qexp = falloc((size_t)f->L * Q * H * dh);
+        f->kl_qlin = falloc((size_t)f->L * Q * H * dh);
+    }
+
+    if (!f->S || !f->z || !f->logf || !f->kv || !f->x || !f->h || !f->q ||
+        !f->k || !f->v || !f->qlin || !f->klin || !f->attn || !f->tmp ||
+        !f->ff1 || !f->ff3 || !f->logits || !f->qexp || !f->kexp ||
+        !f->qphi || !f->kphi || !f->num_lin || !f->num_exp || !f->lora_tmp ||
+        !f->lora_q || !f->lora_k) {
+        ark_fwd_free(f);
+        return NULL;
+    }
+    return f;
+}
+
+void ark_fwd_free(ark_fwd_t *f)
+{
+    if (!f) return;
+    size_t nstate = (size_t)f->K_max * (size_t)f->L * (size_t)f->KH;
+    if (f->kv) {
+        for (size_t i = 0; i < nstate; ++i) {
+            free(f->kv[i].k);
+            free(f->kv[i].v);
+            free(f->kv[i].lpos);
+            free(f->kv[i].pos);
+        }
+        free(f->kv);
+    }
+    free(f->S); free(f->z); free(f->logf);
+    free(f->x); free(f->h); free(f->q); free(f->k); free(f->v);
+    free(f->qlin); free(f->klin); free(f->attn); free(f->tmp);
+    free(f->ff1); free(f->ff3); free(f->logits);
+    free(f->qexp); free(f->kexp); free(f->qphi); free(f->kphi);
+    free(f->num_lin); free(f->num_exp); free(f->lora_tmp);
+    free(f->lora_q); free(f->lora_k);
+    free(f->kl_sample_pos); free(f->kl_kexp); free(f->kl_klin);
+    free(f->kl_v); free(f->kl_p); free(f->kl_r); free(f->kl_logf);
+    free(f->kl_qexp); free(f->kl_qlin);
+    free(f);
+}
+
+void ark_fwd_reset(ark_fwd_t *f, int K, int ctx, int kl_on)
+{
+    if (!f) return;
+    if (K < 1) K = 1;
+    if (K > f->K_max) K = f->K_max;
+    if (ctx < 1) ctx = 1;
+    if (ctx > f->ctx_max) ctx = f->ctx_max;
+    f->K = K;
+    f->ctx = ctx;
+    f->kl_on = kl_on && ctx <= f->kl_cap;
+    f->kl_T = ctx < f->kl_cap ? ctx : f->kl_cap;
+    size_t nstate = (size_t)K * (size_t)f->L * (size_t)f->KH;
+    memset(f->S, 0, nstate * (size_t)f->dh * (size_t)f->dh * sizeof(float));
+    memset(f->z, 0, nstate * (size_t)f->dh * sizeof(float));
+    memset(f->logf, 0, nstate * sizeof(float));
+    for (size_t i = 0; i < nstate; ++i) f->kv[i].count = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* One Ark block                                                       */
+/* ------------------------------------------------------------------ */
+
+static int kl_sample_slot(const ark_fwd_t *f, int pos)
+{
+    if (!f->kl_on || !f->kl_sample_pos) return -1;
+    for (int s = 0; s < f->kl_Q; ++s)
+        if (f->kl_sample_pos[s] == pos) return s;
+    return -1;
+}
+
+static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *active)
+{
+    const int d = f->d, dh = f->dh, KH = f->KH, H = f->H;
+    const int kvw = KH * dh;
+    const float inv_sqrt_dh = 1.0f / sqrtf((float)(dh ? dh : 1));
+
+    ark_tensor_entry_t *t_attn_norm = tfind(m, "b%d.attn_norm", l);
+    ark_tensor_entry_t *t_Wq = tfind(m, "b%d.Wq", l);
+    ark_tensor_entry_t *t_Wk = tfind(m, "b%d.Wk", l);
+    ark_tensor_entry_t *t_Wv = tfind(m, "b%d.Wv", l);
+    ark_tensor_entry_t *t_Wo = tfind(m, "b%d.Wo", l);
+    ark_tensor_entry_t *t_W1 = tfind(m, "b%d.W1", l);
+    ark_tensor_entry_t *t_W3 = tfind(m, "b%d.W3", l);
+    ark_tensor_entry_t *t_W2 = tfind(m, "b%d.W2", l);
+    ark_tensor_entry_t *t_mlp_norm = tfind(m, "b%d.mlp_norm", l);
+    ark_tensor_entry_t *t_out_norm = tfind(m, "b%d.out_norm", l);
+    ark_tensor_entry_t *t_out_gate = tfind(m, "b%d.out_gate", l);
+    ark_tensor_entry_t *t_router = tfind(m, "b%d.router", l);
+    ark_tensor_entry_t *t_router_b = tfind(m, "b%d.router_bias", l);
+    ark_tensor_entry_t *t_forget = tfind(m, "b%d.forget", l);
+    ark_tensor_entry_t *t_forget_b = tfind(m, "b%d.forget_bias", l);
+    ark_tensor_entry_t *t_depth = tfind(m, "b%d.depth", l);
+    ark_tensor_entry_t *t_depth_b = tfind(m, "b%d.depth_bias", l);
+    ark_tensor_entry_t *t_qnorm = tfind(m, "b%d.qnorm", l);
+    ark_tensor_entry_t *t_knorm = tfind(m, "b%d.knorm", l);
+    ark_tensor_entry_t *t_qnorm_lin = tfind(m, "b%d.qnorm_lin", l);
+    ark_tensor_entry_t *t_knorm_lin = tfind(m, "b%d.knorm_lin", l);
+    ark_tensor_entry_t *t_loraAq = tfind(m, "b%d.loraAq", l);
+    ark_tensor_entry_t *t_loraBq = tfind(m, "b%d.loraBq", l);
+    ark_tensor_entry_t *t_loraAk = tfind(m, "b%d.loraAk", l);
+    ark_tensor_entry_t *t_loraBk = tfind(m, "b%d.loraBk", l);
+
+    if (!t_attn_norm || !t_Wq || !t_Wk || !t_Wv || !t_Wo || !t_W1 || !t_W3 ||
+        !t_W2 || !t_mlp_norm || !t_out_norm || !t_out_gate || !t_router ||
+        !t_router_b || !t_forget || !t_forget_b || !t_depth || !t_depth_b ||
+        !t_qnorm || !t_knorm || !t_qnorm_lin || !t_knorm_lin || !t_loraAq ||
+        !t_loraBq || !t_loraAk || !t_loraBk) {
+        *active = 0;
+        return;
+    }
+
+    float *w_attn_norm = ark_tensor_f32(m, t_attn_norm);
+    float *w_mlp_norm = ark_tensor_f32(m, t_mlp_norm);
+    float *w_out_norm = ark_tensor_f32(m, t_out_norm);
+    float *w_out_gate = ark_tensor_f32(m, t_out_gate);
+    float *w_router = ark_tensor_f32(m, t_router);
+    float *w_router_b = ark_tensor_f32(m, t_router_b);
+    float *w_forget = ark_tensor_f32(m, t_forget);
+    float *w_forget_b = ark_tensor_f32(m, t_forget_b);
+    float *w_depth = ark_tensor_f32(m, t_depth);
+    float *w_depth_b = ark_tensor_f32(m, t_depth_b);
+    float *w_qnorm = ark_tensor_f32(m, t_qnorm);
+    float *w_knorm = ark_tensor_f32(m, t_knorm);
+    float *w_qnorm_lin = ark_tensor_f32(m, t_qnorm_lin);
+    float *w_knorm_lin = ark_tensor_f32(m, t_knorm_lin);
+
+    /* h = RMSNorm(x) */
+    ark_rmsnorm(f->x, w_attn_norm, f->h, (size_t)d);
+
+    ark_matmul(m, t_Wq, f->h, f->q);
+    ark_matmul(m, t_Wk, f->h, f->k);
+    ark_matmul(m, t_Wv, f->h, f->v);
+
+    /* Linear-branch QK LoRA adapters (before QK-RMSNorm). */
+    ark_matmul(m, t_loraAq, f->h, f->lora_tmp);
+    ark_matmul(m, t_loraBq, f->lora_tmp, f->lora_q);
+    for (int i = 0; i < d; ++i) f->qlin[i] = f->q[i] + f->lora_q[i];
+    ark_matmul(m, t_loraAk, f->h, f->lora_tmp);
+    ark_matmul(m, t_loraBk, f->lora_tmp, f->lora_k);
+    for (int i = 0; i < kvw; ++i) f->klin[i] = f->k[i] + f->lora_k[i];
+
+    memset(f->attn, 0, (size_t)d * sizeof(float));
+    int sample = kl_sample_slot(f, pos);
+    const float tau = m->hdr.router_tau > 0.0f ? m->hdr.router_tau : 0.5f;
+
+    for (int g = 0; g < KH; ++g) {
+        int idx = ((k * f->L + l) * KH + g);
+        float *S = f->S + (size_t)idx * (size_t)dh * (size_t)dh;
+        float *z = f->z + (size_t)idx * (size_t)dh;
+        ark_kv_t *cache = &f->kv[idx];
+        float *vg = f->v + g * dh;
+
+        float rp = ark_sigmoidf(ark_dot(w_router + (size_t)g * d, f->h, (size_t)d) +
+                                w_router_b[g]);
+        /* Hard 0/1 routing. MeZO is derivative-free, so the straight-through
+           estimator is implicit: the hard branch is what the scalar loss sees. */
+        int r = (rp > tau) ? 1 : 0;
+        float fg = ark_sigmoidf(ark_dot(w_forget + (size_t)g * d, f->h, (size_t)d) +
+                                w_forget_b[g]);
+        if (fg < 1e-4f) fg = 1e-4f;
+        if (fg > 0.9999f) fg = 0.9999f;
+        f->logf[idx] += logf(fg);
+
+        /* Exponential-branch keys are normalized with their own QK-RMSNorm. */
+        ark_rmsnorm(f->k + g * dh, w_knorm, f->kexp + g * dh, (size_t)dh);
+        /* Linear-branch keys: own QK-RMSNorm then 1+ELU. */
+        ark_rmsnorm(f->klin + g * dh, w_knorm_lin, f->klin + g * dh, (size_t)dh);
+        for (int i = 0; i < dh; ++i)
+            f->kphi[g * dh + i] = ark_phi(f->klin[g * dh + i]);
+
+        if (r && kv_reserve(cache, cache->count + 1, dh) < 0) r = 0;
+
+        if (r) {
+            for (int i = 0; i < dh; ++i) z[i] *= fg;
+            for (int i = 0; i < dh; ++i)
+                for (int j = 0; j < dh; ++j) S[i * dh + j] *= fg;
+            memcpy(cache->k + (size_t)cache->count * dh, f->kexp + g * dh,
+                   (size_t)dh * sizeof(float));
+            memcpy(cache->v + (size_t)cache->count * dh, vg,
+                   (size_t)dh * sizeof(float));
+            cache->lpos[cache->count] = f->logf[idx];
+            cache->pos[cache->count] = pos;
+            cache->count++;
+        } else {
+            for (int i = 0; i < dh; ++i) z[i] = fg * z[i] + f->kphi[g * dh + i];
+            for (int i = 0; i < dh; ++i) {
+                float kp = f->kphi[g * dh + i];
+                for (int j = 0; j < dh; ++j)
+                    S[i * dh + j] = fg * S[i * dh + j] + kp * vg[j];
+            }
+        }
+
+        f->step_retained += r;
+        f->step_total += 1;
+
+        if (f->kl_on && k == 0 && l < f->kl_layers && pos < f->kl_T) {
+            size_t T = (size_t)f->kl_T;
+            size_t base = (((size_t)l * T + (size_t)pos) * (size_t)KH + (size_t)g);
+            memcpy(f->kl_kexp + base * dh, f->kexp + g * dh, (size_t)dh * sizeof(float));
+            memcpy(f->kl_klin + base * dh, f->kphi + g * dh, (size_t)dh * sizeof(float));
+            memcpy(f->kl_v + base * dh, vg, (size_t)dh * sizeof(float));
+            f->kl_p[base] = rp;
+            f->kl_r[base] = (float)r;
+            f->kl_logf[base] = f->logf[idx];
+        }
+
+        for (int hh = g * (H / KH); hh < (g + 1) * (H / KH); ++hh) {
+            float *qexp = f->qexp + hh * dh;
+            float *qphi = f->qphi + hh * dh;
+            ark_rmsnorm(f->q + hh * dh, w_qnorm, qexp, (size_t)dh);
+            for (int i = 0; i < dh; ++i) qexp[i] *= inv_sqrt_dh;
+
+            ark_rmsnorm(f->qlin + hh * dh, w_qnorm_lin, qphi, (size_t)dh);
+            for (int i = 0; i < dh; ++i) qphi[i] *= inv_sqrt_dh;
+
+            if (sample >= 0) {
+                size_t Q = (size_t)f->kl_Q;
+                size_t Hn = (size_t)H;
+                size_t off = (((size_t)l * Q + (size_t)sample) * Hn + (size_t)hh) * dh;
+                memcpy(f->kl_qexp + off, qexp, (size_t)dh * sizeof(float));
+                memcpy(f->kl_qlin + off, qphi, (size_t)dh * sizeof(float));
+            }
+            for (int i = 0; i < dh; ++i) qphi[i] = ark_phi(qphi[i]);
+
+            /* Linear branch: read the fixed-size recurrent state. */
+            double den_lin = 0.0;
+            for (int i = 0; i < dh; ++i) den_lin += (double)qphi[i] * (double)z[i];
+            float logZl = -INFINITY;
+            if (den_lin > 1e-30) {
+                logZl = (float)log(den_lin);
+                for (int j = 0; j < dh; ++j) {
+                    double acc = 0.0;
+                    for (int i = 0; i < dh; ++i)
+                        acc += (double)qphi[i] * (double)S[i * dh + j];
+                    f->num_lin[j] = (float)(acc / den_lin);
+                }
+            }
+
+            /* Exponential branch: online softmax over retained KV entries. */
+            float mx = -1e30f;
+            float sum = 0.0f;
+            memset(f->num_exp, 0, (size_t)dh * sizeof(float));
+            for (int e = 0; e < cache->count; ++e) {
+                float score = ark_dot(qexp, cache->k + (size_t)e * dh, (size_t)dh) +
+                              (f->logf[idx] - cache->lpos[e]);
+                if (score > mx) {
+                    float corr = expf(mx - score);
+                    sum *= corr;
+                    for (int j = 0; j < dh; ++j) f->num_exp[j] *= corr;
+                    mx = score;
+                }
+                float w = expf(score - mx);
+                sum += w;
+                const float *ve = cache->v + (size_t)e * dh;
+                for (int j = 0; j < dh; ++j) f->num_exp[j] += w * ve[j];
+            }
+            float logZe = -INFINITY;
+            if (sum > 1e-30f) {
+                logZe = mx + logf(sum);
+                for (int j = 0; j < dh; ++j) f->num_exp[j] /= sum;
+            }
+
+            float *out = f->attn + hh * dh;
+            if (logZl == -INFINITY && logZe == -INFINITY) {
+                memset(out, 0, (size_t)dh * sizeof(float));
+            } else if (logZl == -INFINITY) {
+                memcpy(out, f->num_exp, (size_t)dh * sizeof(float));
+            } else if (logZe == -INFINITY) {
+                memcpy(out, f->num_lin, (size_t)dh * sizeof(float));
+            } else {
+                float mx2 = logZl > logZe ? logZl : logZe;
+                float wl = expf(logZl - mx2);
+                float we = expf(logZe - mx2);
+                float inv = 1.0f / (wl + we);
+                for (int j = 0; j < dh; ++j)
+                    out[j] = (wl * f->num_lin[j] + we * f->num_exp[j]) * inv;
+            }
+        }
+    }
+
+    /* RMS-normalized output, swish gate, output projection. */
+    ark_rmsnorm(f->attn, w_out_norm, f->tmp, (size_t)d);
+    for (int i = 0; i < d; ++i)
+        f->tmp[i] *= ark_siluf(w_out_gate[i] * f->h[i]);
+    ark_matmul(m, t_Wo, f->tmp, f->h);
+    for (int i = 0; i < d; ++i) f->x[i] += f->h[i];
+
+    /* Gated MLP. */
+    ark_rmsnorm(f->x, w_mlp_norm, f->h, (size_t)d);
+    ark_matmul(m, t_W1, f->h, f->ff1);
+    ark_matmul(m, t_W3, f->h, f->ff3);
+    for (int i = 0; i < f->ff; ++i) f->ff1[i] = ark_siluf(f->ff1[i]) * f->ff3[i];
+    ark_matmul(m, t_W2, f->ff1, f->h);
+    for (int i = 0; i < d; ++i) f->x[i] += f->h[i];
+
+    /* Vertical token wormhole: easy tokens leave the folded stack early. */
+    float dp = ark_sigmoidf(ark_dot(w_depth, f->x, (size_t)d) + w_depth_b[0]);
+    if (dp > 0.5f) *active = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Forward step                                                        */
+/* ------------------------------------------------------------------ */
+
+int ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos)
+{
+    if (!m || !f) return -1;
+    if (token < 0 || token >= f->vocab) token = 0;
+    ark_tensor_entry_t *t_emb = ark_tensor_find(m, "tok_emb");
+    ark_tensor_entry_t *t_lm = ark_tensor_find(m, "lm_head");
+    ark_tensor_entry_t *t_final = ark_tensor_find(m, "final_norm");
+    ark_tensor_entry_t *t_se = ark_tensor_find(m, "step_emb");
+    ark_tensor_entry_t *t_sg = ark_tensor_find(m, "step_gate");
+    if (!t_emb || !t_lm || !t_final || !t_se || !t_sg) return -2;
+
+    f->step_retained = 0;
+    f->step_total = 0;
+    ark_embed_row(m, t_emb, (size_t)token, f->x);
+
+    int active = 1;
+    for (int k = 0; k < f->K && active; ++k) {
+        const float *se = (const float *)(const void *)(m->map + t_se->data_off) +
+                          (size_t)k * f->d;
+        const float *sg = (const float *)(const void *)(m->map + t_sg->data_off) +
+                          (size_t)k * f->d;
+        for (int i = 0; i < f->d; ++i) f->x[i] += se[i] * sg[i];
+        for (int l = 0; l < f->L; ++l) {
+            ark_block(m, f, k, l, pos, &active);
+            if (!active) break;
+        }
+    }
+
+    ark_rmsnorm(f->x, ark_tensor_f32(m, t_final), f->tmp, (size_t)f->d);
+    ark_matmul(m, t_lm, f->tmp, f->logits);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Router distillation loss (sampled-query KL)                         */
+/* ------------------------------------------------------------------ */
+
+static void softmax_into(const float *s, int n, float *p)
+{
+    float mx = -1e30f;
+    for (int i = 0; i < n; ++i) if (s[i] > mx) mx = s[i];
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        p[i] = expf(s[i] - mx);
+        sum += (double)p[i];
+    }
+    if (sum > 0.0) {
+        float inv = (float)(1.0 / sum);
+        for (int i = 0; i < n; ++i) p[i] *= inv;
+    }
+}
+
+float ark_router_kl(ark_model_t *m, ark_fwd_t *f, int T, int Q)
+{
+    (void)m;
+    if (!f || !f->kl_on || Q <= 0 || T <= 1 || !f->kl_kexp) return 0.0f;
+    if (Q > f->kl_Q) Q = f->kl_Q;
+    const int dh = f->dh, KH = f->KH, H = f->H;
+
+    float *pe = (float *)malloc((size_t)T * sizeof(float));
+    float *pl = (float *)malloc((size_t)T * sizeof(float));
+    float *pt = (float *)malloc((size_t)T * sizeof(float));
+    if (!pe || !pl || !pt) {
+        free(pe); free(pl); free(pt);
+        return 0.0f;
+    }
+
+    double total = 0.0;
+    long count = 0;
+    for (int l = 0; l < f->kl_layers && l < f->L; ++l) {
+        for (int s = 0; s < Q; ++s) {
+            int p = f->kl_sample_pos[s];
+            if (p < 0 || p >= T) continue;
+            for (int g = 0; g < KH; ++g) {
+                size_t Tn = (size_t)T;
+                size_t lq = ((size_t)l * (size_t)Q + (size_t)s) * (size_t)H;
+                for (int hh = g * (H / KH); hh < (g + 1) * (H / KH); ++hh) {
+                    const float *qexp = f->kl_qexp + (lq + (size_t)hh) * dh;
+                    const float *qlin = f->kl_qlin + (lq + (size_t)hh) * dh;
+                    float qphi[512];
+                    if (dh > 512) continue;
+                    for (int i = 0; i < dh; ++i) qphi[i] = ark_phi(qlin[i]);
+
+                    float logf_q = f->kl_logf[(((size_t)l * Tn + (size_t)p) * KH) + (size_t)g];
+                    for (int j = 0; j <= p; ++j) {
+                        size_t base = (((size_t)l * Tn + (size_t)j) * KH) + (size_t)g;
+                        float decay = logf_q - f->kl_logf[base];
+                        const float *ke = f->kl_kexp + base * dh;
+                        const float *kl = f->kl_klin + base * dh;
+                        pe[j] = ark_dot(qexp, ke, (size_t)dh) + decay;
+                        float sc = 0.0f;
+                        for (int i = 0; i < dh; ++i) sc += qphi[i] * kl[i];
+                        pl[j] = sc + decay;
+                    }
+                    int n = p + 1;
+                    softmax_into(pe, n, pe);
+                    softmax_into(pl, n, pl);
+
+                    double zt = 0.0;
+                    for (int j = 0; j <= p; ++j) {
+                        size_t base = (((size_t)l * Tn + (size_t)j) * KH) + (size_t)g;
+                        float rp = f->kl_p[base];
+                        pt[j] = rp * pe[j] + (1.0f - rp) * pl[j];
+                        zt += (double)pt[j];
+                    }
+                    if (zt <= 0.0) continue;
+                    double kl = 0.0;
+                    for (int j = 0; j <= p; ++j) {
+                        double qv = (double)pe[j];
+                        double pv = (double)pt[j] / zt;
+                        if (qv > 1e-12 && pv > 1e-12)
+                            kl += qv * log(qv / pv);
+                    }
+                    total += kl;
+                    count++;
+                }
+            }
+        }
+    }
+    free(pe); free(pl); free(pt);
+    return count > 0 ? (float)(total / (double)count) : 0.0f;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sequence loss                                                       */
+/* ------------------------------------------------------------------ */
+
+float ark_forward_loss(ark_model_t *m, ark_fwd_t *f, const int32_t *tokens,
+                       int B, int T, int K, float *kl_out, float *ret_out)
+{
+    if (!m || !f || !tokens || B < 1 || T < 2) return 0.0f;
+    double ce = 0.0;
+    long count = 0;
+    f->retained_total = 0;
+    f->entries_total = 0;
+
+    for (int b = 0; b < B; ++b) {
+        long long rt = f->retained_total;
+        long long et = f->entries_total;
+        ark_fwd_reset(f, K, T, f->kl_on);
+        f->retained_total = rt;
+        f->entries_total = et;
+        uint64_t rng = m->hdr.rng_seed ^ (uint64_t)(0x9E3779B9u * (uint32_t)(b + 1));
+        for (int s = 0; s < f->kl_Q; ++s) {
+            rng = ark_splitmix64(rng + 0x9E3779B97F4A7C15ULL);
+            f->kl_sample_pos[s] = (int)(rng % (uint64_t)(T > 1 ? T - 1 : 1));
+        }
+
+        for (int t = 0; t < T - 1; ++t) {
+            if (ark_fwd_step(m, f, tokens[(size_t)b * T + (size_t)t], t) < 0)
+                continue;
+            int tgt = tokens[(size_t)b * T + (size_t)t + 1];
+            if (tgt < 0 || tgt >= f->vocab) continue;
+            float mx = -1e30f;
+            for (int i = 0; i < f->vocab; ++i)
+                if (f->logits[i] > mx) mx = f->logits[i];
+            double se = 0.0;
+            for (int i = 0; i < f->vocab; ++i) se += exp((double)f->logits[i] - (double)mx);
+            double lse = (double)mx + log(se);
+            ce += lse - (double)f->logits[tgt];
+            count++;
+            f->retained_total += f->step_retained;
+            f->entries_total += f->step_total;
+        }
+    }
+
+    float kl = 0.0f;
+    if (f->kl_on && T > 1) kl = ark_router_kl(m, f, T, f->kl_Q);
+    if (kl_out) *kl_out = kl;
+    if (ret_out) {
+        *ret_out = f->entries_total > 0
+                       ? (float)((double)f->retained_total / (double)f->entries_total)
+                       : 0.0f;
+    }
+    return count > 0 ? (float)(ce / (double)count) : 0.0f;
+}
+
+/* ------------------------------------------------------------------ */
+/* MeZO: forward-only zeroth-order optimization                        */
+/* ------------------------------------------------------------------ */
+
+float ark_mezo_step(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
+                    const int32_t *tokens, int B, int T, int K,
+                    float lr, uint64_t seed, uint64_t step,
+                    float *kl_out, float *ret_out)
+{
+    if (!m || !f || !tiles || tiles->n == 0) return 0.0f;
+
+    for (size_t i = 0; i < tiles->n; ++i)
+        ark_tile_shift(m, &tiles->v[i], 1, seed, step);
+
+    float kl_p = 0.0f, ret_p = 0.0f;
+    float ce_p = ark_forward_loss(m, f, tokens, B, T, K, &kl_p, &ret_p);
+    float lin_p = 1.0f - ret_p;
+    float short_p = 1.0f - m->hdr.retention_target - lin_p;
+    if (short_p < 0.0f) short_p = 0.0f;
+    float budget_p = short_p * short_p;
+    float total_p = ce_p + m->hdr.kl_weight * kl_p +
+                    m->hdr.budget_lambda * m->hdr.budget_weight * budget_p;
+
+    for (size_t i = 0; i < tiles->n; ++i)
+        ark_tile_shift(m, &tiles->v[i], -2, seed, step);
+
+    float kl_m = 0.0f, ret_m = 0.0f;
+    float ce_m = ark_forward_loss(m, f, tokens, B, T, K, &kl_m, &ret_m);
+    float lin_m = 1.0f - ret_m;
+    float short_m = 1.0f - m->hdr.retention_target - lin_m;
+    if (short_m < 0.0f) short_m = 0.0f;
+    float budget_m = short_m * short_m;
+    float total_m = ce_m + m->hdr.kl_weight * kl_m +
+                    m->hdr.budget_lambda * m->hdr.budget_weight * budget_m;
+
+    float dloss = total_p - total_m;
+    for (size_t i = 0; i < tiles->n; ++i)
+        ark_tile_finish(m, &tiles->v[i], lr, seed, step, dloss);
+
+    (void)ark_model_flush(m);
+    if (kl_out) *kl_out = kl_p;
+    if (ret_out) *ret_out = ret_p;
+    return total_p;
+}
+
+/* ------------------------------------------------------------------ */
+/* Generation                                                          */
+/* ------------------------------------------------------------------ */
+
+int ark_generate(ark_model_t *m, ark_fwd_t *f, const int32_t *prompt,
+                 int np, int max_new, float temp, int top_k,
+                 int32_t *out, int *out_n, int *trace_keep,
+                 int *trace_total, uint64_t seed)
+{
+    if (!m || !f || !prompt || np < 1 || max_new < 0 || !out || !out_n) return -1;
+    int K = (int)m->hdr.cur_loops;
+    if (K < 1) K = 1;
+    if (K > (int)m->hdr.n_loops_max) K = (int)m->hdr.n_loops_max;
+    int ctx = np + max_new + 2;
+    if (ctx > f->ctx) ctx = f->ctx;
+    ark_fwd_reset(f, K, ctx, 0);
+
+    uint64_t rng = seed ? seed : m->hdr.rng_seed;
+    for (int i = 0; i < np; ++i) {
+        if (ark_fwd_step(m, f, prompt[i], i) < 0) return -2;
+        if (trace_keep) trace_keep[i] = f->step_retained;
+        if (trace_total) trace_total[i] = f->step_total;
+    }
+
+    int n = 0;
+    for (int i = 0; i < max_new; ++i) {
+        int idx = (int)ark_softmax_topk(f->logits, (size_t)f->vocab, temp, top_k, &rng);
+        if (idx < 0) idx = 0;
+        out[n++] = (int32_t)idx;
+        if (i + 1 < max_new) {
+            int pos = np + i;
+            if (pos >= f->ctx) break;
+            if (ark_fwd_step(m, f, idx, pos) < 0) break;
+            if (trace_keep && pos < np + max_new) trace_keep[pos] = f->step_retained;
+            if (trace_total && pos < np + max_new) trace_total[pos] = f->step_total;
+        }
+    }
+    *out_n = n;
+    return 0;
+}

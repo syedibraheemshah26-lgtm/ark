@@ -1,0 +1,481 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "ark_core.h"
+
+#include <inttypes.h>
+#include <signal.h>
+#include <sys/stat.h>
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+static const char *opt(int argc, char **argv, const char *name, const char *def)
+{
+    for (int i = 1; i + 1 < argc; ++i)
+        if (strcmp(argv[i], name) == 0) return argv[i + 1];
+    return def;
+}
+
+static int has_flag(int argc, char **argv, const char *name)
+{
+    for (int i = 1; i < argc; ++i)
+        if (strcmp(argv[i], name) == 0) return 1;
+    return 0;
+}
+
+static uint64_t file_size(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return (uint64_t)st.st_size;
+}
+
+static uint64_t physical_params(const ark_model_t *m)
+{
+    uint64_t n = 0;
+    for (int i = 0; i < m->n_tensors; ++i) n += m->tensors[i].n_elem;
+    return n;
+}
+
+static const char *quant_name(uint32_t q)
+{
+    if (q == ARK_Q_INT4) return "int4";
+    if (q == ARK_Q_FP32) return "fp32";
+    return "ternary";
+}
+
+int ark_cmd_create(int argc, char **argv)
+{
+    const char *out = opt(argc, argv, "--out", NULL);
+    const char *preset = opt(argc, argv, "--preset", NULL);
+    if (!out) {
+        fprintf(stderr, "create: --out required\n");
+        return 2;
+    }
+
+    ark_header_t h = {0};
+    h.d_model = 96;
+    h.n_heads = 6;
+    h.n_kv_heads = 2;
+    h.d_ff = 256;
+    h.n_phys_layers = 2;
+    h.n_loops_max = 4;
+    h.vocab_size = 512;
+    h.max_seq = 512;
+    h.quant = ARK_Q_INT4;
+    h.lora_rank = 4;
+    h.retention_target = 0.10f;
+    h.router_tau = 0.5f;
+    h.kl_samples = 10;
+    h.kl_weight = 0.05f;
+    h.budget_weight = 1.0f;
+    h.budget_lambda = 0.1f;
+    h.lr = 0.02f;
+
+    if (preset) {
+        if (ark_preset_config(preset, &h) != 0) {
+            fprintf(stderr, "create: unknown preset '%s'\n", preset);
+            return 2;
+        }
+        h.quant = strcmp(preset, "tiny") == 0 ? ARK_Q_INT4 : ARK_Q_TERNARY;
+        h.max_seq = strcmp(preset, "deep") == 0 ? 8192u
+                   : (strcmp(preset, "potato") == 0 ? 4096u : 2048u);
+        if (strcmp(preset, "tiny") == 0) {
+            h.flags |= ARK_FLAG_FP32_IO | ARK_FLAG_FP32_ALL;
+            h.lr = 0.0005f;
+        }
+    }
+    if (has_flag(argc, argv, "--fp32-io")) h.flags |= ARK_FLAG_FP32_IO;
+    if (has_flag(argc, argv, "--fp32-all")) h.flags |= ARK_FLAG_FP32_IO | ARK_FLAG_FP32_ALL;
+
+    const char *v;
+    if ((v = opt(argc, argv, "--d-model", NULL))) h.d_model = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--heads", NULL))) h.n_heads = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--kv-heads", NULL))) h.n_kv_heads = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--ff", NULL))) h.d_ff = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--layers", NULL))) h.n_phys_layers = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--loops", NULL))) h.n_loops_max = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--vocab", NULL))) h.vocab_size = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--max-seq", NULL))) h.max_seq = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--lora", NULL))) h.lora_rank = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--seed", NULL))) h.rng_seed = (uint64_t)strtoull(v, NULL, 10);
+    if ((v = opt(argc, argv, "--retention", NULL))) h.retention_target = (float)atof(v);
+    if ((v = opt(argc, argv, "--tau", NULL))) h.router_tau = (float)atof(v);
+    if ((v = opt(argc, argv, "--lr", NULL))) h.lr = (float)atof(v);
+    if ((v = opt(argc, argv, "--kl-samples", NULL))) h.kl_samples = (uint32_t)atoi(v);
+    if ((v = opt(argc, argv, "--kl-weight", NULL))) h.kl_weight = (float)atof(v);
+    if ((v = opt(argc, argv, "--quant", NULL))) {
+        h.quant = strcmp(v, "int4") == 0 ? ARK_Q_INT4 : ARK_Q_TERNARY;
+    }
+
+    int verbose = has_flag(argc, argv, "--verbose");
+    int rc = ark_model_create(out, &h, verbose);
+    if (rc != 0) {
+        printf("{\"event\":\"error\",\"message\":\"create failed\",\"code\":%d}\n", rc);
+        return 1;
+    }
+    uint64_t bytes = file_size(out);
+    uint64_t phys = 0;
+    ark_model_t check;
+    if (ark_model_open(&check, out, 0) == 0) {
+        phys = physical_params(&check);
+        ark_model_close(&check);
+    }
+    const char *qname = (h.flags & ARK_FLAG_FP32_ALL) ? "fp32"
+                        : ((h.flags & ARK_FLAG_FP32_IO) ? "mixed" : quant_name(h.quant));
+    printf("{\"event\":\"created\",\"path\":\"%s\",\"bytes\":%" PRIu64
+           ",\"physical_params\":%" PRIu64 ",\"virtual_params\":%" PRIu64
+           ",\"loops\":%u,\"quant\":\"%s\"}\n",
+           out, bytes, phys, phys * h.n_loops_max, h.n_loops_max, qname);
+    return 0;
+}
+
+int ark_cmd_info(int argc, char **argv)
+{
+    const char *path = opt(argc, argv, "--model", NULL);
+    if (!path) { fprintf(stderr, "info: --model required\n"); return 2; }
+    ark_model_t m;
+    int rc = ark_model_open(&m, path, 0);
+    if (rc != 0) {
+        printf("{\"event\":\"error\",\"message\":\"open failed\",\"code\":%d}\n", rc);
+        return 1;
+    }
+    uint64_t phys = physical_params(&m);
+    uint64_t bytes = file_size(path);
+    const char *qname = (m.hdr.flags & ARK_FLAG_FP32_ALL) ? "fp32"
+                        : ((m.hdr.flags & ARK_FLAG_FP32_IO) ? "mixed" : quant_name(m.hdr.quant));
+    printf("{\"event\":\"info\",\"path\":\"%s\",\"bytes\":%" PRIu64
+           ",\"physical_params\":%" PRIu64 ",\"virtual_params\":%" PRIu64
+           ",\"active_params\":%" PRIu64 ",\"d_model\":%u,\"n_heads\":%u"
+           ",\"n_kv_heads\":%u,\"d_ff\":%u,\"layers\":%u,\"loops_max\":%u"
+           ",\"cur_loops\":%u,\"cur_ctx\":%u,\"vocab\":%u,\"quant\":\"%s\""
+           ",\"retention_target\":%.4f,\"train_steps\":%" PRIu64
+           ",\"train_tokens\":%" PRIu64 "}\n",
+           path, bytes, phys, phys * m.hdr.n_loops_max,
+           phys * (m.hdr.cur_loops ? m.hdr.cur_loops : 1u),
+           m.hdr.d_model, m.hdr.n_heads, m.hdr.n_kv_heads, m.hdr.d_ff,
+           m.hdr.n_phys_layers, m.hdr.n_loops_max, m.hdr.cur_loops,
+           m.hdr.cur_ctx, m.hdr.vocab_size, qname,
+           (double)m.hdr.retention_target, m.hdr.train_steps, m.hdr.train_tokens);
+    ark_model_close(&m);
+    return 0;
+}
+
+static int32_t *load_tokens(const char *path, size_t *n_out)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || (sz % 4) != 0) { fclose(f); return NULL; }
+    size_t n = (size_t)sz / sizeof(int32_t);
+    int32_t *tok = (int32_t *)malloc(n * sizeof(int32_t));
+    if (!tok) { fclose(f); return NULL; }
+    if (fread(tok, sizeof(int32_t), n, f) != n) {
+        free(tok);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *n_out = n;
+    return tok;
+}
+
+int ark_cmd_train(int argc, char **argv)
+{
+    const char *model_path = opt(argc, argv, "--model", NULL);
+    const char *tokens_path = opt(argc, argv, "--tokens", NULL);
+    if (!model_path || !tokens_path) {
+        fprintf(stderr, "train: --model and --tokens required\n");
+        return 2;
+    }
+
+    uint64_t steps = (uint64_t)strtoull(opt(argc, argv, "--steps", "100"), NULL, 10);
+    int B = atoi(opt(argc, argv, "--batch", "1"));
+    int T = atoi(opt(argc, argv, "--ctx", "256"));
+    int loops = atoi(opt(argc, argv, "--loops", "1"));
+    int max_loops = atoi(opt(argc, argv, "--max-loops", "0"));
+    uint64_t stage_steps = (uint64_t)strtoull(opt(argc, argv, "--stage-steps", "100"), NULL, 10);
+    int curriculum = !has_flag(argc, argv, "--no-curriculum");
+    float lr = (float)atof(opt(argc, argv, "--lr", "0"));
+    uint64_t seed = (uint64_t)strtoull(opt(argc, argv, "--seed", "0"), NULL, 10);
+
+    ark_model_t m;
+    int rc = ark_model_open(&m, model_path, 1);
+    if (rc != 0) {
+        printf("{\"event\":\"error\",\"message\":\"open failed\",\"code\":%d}\n", rc);
+        return 1;
+    }
+    size_t n_tokens = 0;
+    int32_t *tok = load_tokens(tokens_path, &n_tokens);
+    if (!tok || n_tokens < 3) {
+        printf("{\"event\":\"error\",\"message\":\"token file missing or too small\"}\n");
+        free(tok);
+        ark_model_close(&m);
+        return 1;
+    }
+
+    if (max_loops <= 0 || max_loops > (int)m.hdr.n_loops_max) max_loops = (int)m.hdr.n_loops_max;
+    if (loops < 1) loops = 1;
+    if (loops > max_loops) loops = max_loops;
+    if (B < 1) B = 1;
+    if (T < 2) T = 2;
+    if ((size_t)T >= n_tokens) T = (int)(n_tokens - 1);
+    if (lr <= 0.0f) lr = m.hdr.lr > 0.0f ? m.hdr.lr : 0.02f;
+    if (seed == 0) seed = m.hdr.rng_seed ^ 0x9E3779B97F4A7C15ULL;
+
+    int max_ctx = (int)m.hdr.max_seq;
+    if (max_ctx < T) max_ctx = T;
+    ark_fwd_t *fwd = ark_fwd_new(&m, max_ctx, 1);
+    if (!fwd) {
+        printf("{\"event\":\"error\",\"message\":\"forward alloc failed\"}\n");
+        free(tok);
+        ark_model_close(&m);
+        return 1;
+    }
+
+    ark_tile_list_t tiles;
+    if (ark_tiles_build(&m, ARK_TILE_BYTES, &tiles) != 0) {
+        printf("{\"event\":\"error\",\"message\":\"tile build failed\"}\n");
+        ark_fwd_free(fwd);
+        free(tok);
+        ark_model_close(&m);
+        return 1;
+    }
+    uint64_t tile_bytes_total = 0;
+    for (size_t i = 0; i < tiles.n; ++i) {
+        ark_tensor_entry_t *t = &m.tensors[tiles.v[i].tensor];
+        tile_bytes_total += (uint64_t)ark_row_stride((int)t->quant, t->row_len) *
+                            (uint64_t)tiles.v[i].row_count;
+    }
+
+    int32_t *batch = (int32_t *)malloc((size_t)B * (size_t)T * sizeof(int32_t));
+    if (!batch) {
+        printf("{\"event\":\"error\",\"message\":\"batch alloc failed\"}\n");
+        ark_tiles_free(&tiles);
+        ark_fwd_free(fwd);
+        free(tok);
+        ark_model_close(&m);
+        return 1;
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    uint64_t rng = seed;
+    double t0 = ark_now_sec();
+    double last = t0;
+    uint64_t tokens_seen = 0;
+    float last_loss = 0.0f, last_kl = 0.0f, last_ret = 0.0f;
+    int stage = 0;
+    static const int stage_ctx[4] = {512, 2048, 8192, 8192};
+
+    printf("{\"event\":\"start\",\"model\":\"%s\",\"steps\":%" PRIu64
+           ",\"batch\":%d,\"ctx\":%d,\"loops\":%d,\"lr\":%.6f,\"ram_mb\":%.1f"
+           ",\"tiles\":%zu,\"physical_params\":%" PRIu64 "}\n",
+           model_path, steps, B, T, loops, (double)lr, ark_rss_mb(), tiles.n,
+           physical_params(&m));
+    fflush(stdout);
+
+    for (uint64_t step = 1; step <= steps; ++step) {
+        if (g_stop) break;
+
+        if (curriculum && step > 1 && stage_steps > 0 &&
+            ((step - 1) % stage_steps) == 0 && loops < max_loops) {
+            loops *= 2;
+            if (loops > max_loops) loops = max_loops;
+            if (stage < 3) stage++;
+            T = stage_ctx[stage];
+            if (T > max_ctx) T = max_ctx;
+            if ((size_t)T >= n_tokens) T = (int)(n_tokens - 1);
+            printf("{\"event\":\"stage\",\"stage\":%d,\"loops\":%d,\"ctx\":%d}\n",
+                   stage, loops, T);
+            fflush(stdout);
+        }
+
+        for (int b = 0; b < B; ++b) {
+            rng = ark_splitmix64(rng + 0x9E3779B97F4A7C15ULL);
+            size_t span = n_tokens - (size_t)T;
+            size_t off = span > 0 ? (size_t)(rng % (uint64_t)span) : 0;
+            for (int t = 0; t < T; ++t)
+                batch[(size_t)b * T + t] = tok[off + (size_t)t];
+        }
+
+        float kl = 0.0f, ret = 0.0f;
+        float loss = ark_mezo_step(&m, fwd, &tiles, batch, B, T, loops,
+                                   lr, seed, step, &kl, &ret);
+        if (!isfinite(loss)) loss = 999.0f;
+
+        m.hdr.train_steps = step;
+        m.hdr.train_tokens += (uint64_t)B * (uint64_t)(T - 1);
+        m.hdr.cur_loops = (uint32_t)loops;
+        m.hdr.cur_ctx = (uint32_t)T;
+        m.hdr.budget_lambda += 0.01f * ((1.0f - m.hdr.retention_target) - (1.0f - ret));
+        if (m.hdr.budget_lambda < 0.0f) m.hdr.budget_lambda = 0.0f;
+        if (m.hdr.budget_lambda > 10.0f) m.hdr.budget_lambda = 10.0f;
+        lr *= 0.9995f;
+        m.hdr.lr = lr;
+        ark_model_flush(&m);
+
+        tokens_seen += (uint64_t)B * (uint64_t)(T - 1);
+        double now = ark_now_sec();
+        double dt = now - last;
+        if (dt <= 1e-9) dt = 1e-9;
+        last = now;
+        last_loss = loss;
+        last_kl = kl;
+        last_ret = ret;
+
+        double tok_s = (double)((uint64_t)B * (uint64_t)(T - 1)) / dt;
+        double steps_s = 1.0 / dt;
+        double disk_mbs = (double)tile_bytes_total * 5.0 / dt / 1e6;
+        printf("{\"event\":\"step\",\"step\":%" PRIu64 ",\"loss\":%.5f"
+               ",\"ppl\":%.4f,\"kl\":%.6f,\"retention\":%.4f,\"loops\":%d"
+               ",\"ctx\":%d,\"ram_mb\":%.1f,\"tok_s\":%.1f,\"steps_s\":%.2f"
+               ",\"disk_mb_s\":%.1f,\"lambda\":%.4f,\"tokens\":%" PRIu64
+               ",\"elapsed\":%.2f}\n",
+               step, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
+               (double)kl, (double)ret, loops, T, ark_rss_mb(), tok_s, steps_s,
+               disk_mbs, (double)m.hdr.budget_lambda, tokens_seen,
+               now - t0);
+        fflush(stdout);
+    }
+
+    ark_model_flush(&m);
+    printf("{\"event\":\"%s\",\"steps\":%" PRIu64 ",\"tokens\":%" PRIu64
+           ",\"loss\":%.5f,\"kl\":%.6f,\"retention\":%.4f,\"loops\":%d"
+           ",\"ctx\":%d,\"elapsed\":%.2f,\"ram_mb\":%.1f}\n",
+           g_stop ? "stopped" : "done", m.hdr.train_steps, tokens_seen,
+           (double)last_loss, (double)last_kl, (double)last_ret, loops, T,
+           ark_now_sec() - t0, ark_rss_mb());
+    fflush(stdout);
+
+    free(batch);
+    ark_tiles_free(&tiles);
+    ark_fwd_free(fwd);
+    free(tok);
+    ark_model_close(&m);
+    return 0;
+}
+
+static int parse_prompt(const char *s, int32_t **out, int *n_out)
+{
+    int cap = 16, n = 0;
+    int32_t *v = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    if (!v) return -1;
+    const char *p = s;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\n' || *p == '\t') p++;
+        if (!*p) break;
+        char *end = NULL;
+        long x = strtol(p, &end, 10);
+        if (end == p) break;
+        if (n == cap) {
+            cap *= 2;
+            int32_t *nv = (int32_t *)realloc(v, (size_t)cap * sizeof(int32_t));
+            if (!nv) { free(v); return -1; }
+            v = nv;
+        }
+        v[n++] = (int32_t)x;
+        p = end;
+    }
+    *out = v;
+    *n_out = n;
+    return 0;
+}
+
+int ark_cmd_generate(int argc, char **argv)
+{
+    const char *model_path = opt(argc, argv, "--model", NULL);
+    const char *prompt_s = opt(argc, argv, "--prompt-tokens", NULL);
+    if (!model_path || !prompt_s) {
+        fprintf(stderr, "generate: --model and --prompt-tokens required\n");
+        return 2;
+    }
+    int max_new = atoi(opt(argc, argv, "--max-tokens", "32"));
+    float temp = (float)atof(opt(argc, argv, "--temp", "0.8"));
+    int top_k = atoi(opt(argc, argv, "--top-k", "40"));
+    uint64_t seed = (uint64_t)strtoull(opt(argc, argv, "--seed", "0"), NULL, 10);
+    int want_trace = has_flag(argc, argv, "--trace");
+
+    int32_t *prompt = NULL;
+    int np = 0;
+    if (parse_prompt(prompt_s, &prompt, &np) != 0 || np < 1) {
+        printf("{\"event\":\"error\",\"message\":\"bad prompt tokens\"}\n");
+        free(prompt);
+        return 1;
+    }
+
+    ark_model_t m;
+    int rc = ark_model_open(&m, model_path, 0);
+    if (rc != 0) {
+        printf("{\"event\":\"error\",\"message\":\"open failed\",\"code\":%d}\n", rc);
+        free(prompt);
+        return 1;
+    }
+    int ctx = np + max_new + 4;
+    ark_fwd_t *fwd = ark_fwd_new(&m, ctx, 0);
+    if (!fwd) {
+        printf("{\"event\":\"error\",\"message\":\"forward alloc failed\"}\n");
+        ark_model_close(&m);
+        free(prompt);
+        return 1;
+    }
+    int32_t *out = (int32_t *)calloc((size_t)(max_new > 0 ? max_new : 1), sizeof(int32_t));
+    int *tk = (int *)calloc((size_t)(np + max_new + 1), sizeof(int));
+    int *tt = (int *)calloc((size_t)(np + max_new + 1), sizeof(int));
+    int n = 0;
+    rc = ark_generate(&m, fwd, prompt, np, max_new, temp, top_k, out, &n, tk, tt, seed);
+    if (rc != 0) {
+        printf("{\"event\":\"error\",\"message\":\"generation failed\",\"code\":%d}\n", rc);
+    } else {
+        printf("{\"event\":\"generated\",\"tokens\":[");
+        for (int i = 0; i < n; ++i) printf("%s%d", i ? "," : "", (int)out[i]);
+        printf("],\"prompt_len\":%d,\"ram_mb\":%.1f,\"loops\":%u,\"trace\":[",
+               np, ark_rss_mb(), m.hdr.cur_loops);
+        if (want_trace) {
+            for (int i = 0; i < np; ++i)
+                printf("%s{\"retained\":%d,\"total\":%d}", i ? "," : "", tk[i], tt[i]);
+        }
+        printf("]}\n");
+    }
+
+    ark_fwd_free(fwd);
+    free(out);
+    free(tk);
+    free(tt);
+    free(prompt);
+    ark_model_close(&m);
+    return rc == 0 ? 0 : 1;
+}
+
+static void usage(void)
+{
+    printf("ArkForge core %s\n", ARK_VERSION);
+    printf("usage:\n");
+    printf("  arkforge-core create --out FILE --preset tiny|pocket|potato|deep [--vocab N]\n");
+    printf("  arkforge-core info --model FILE\n");
+    printf("  arkforge-core train --model FILE --tokens FILE --steps N [--ctx N] [--loops N]\n");
+    printf("  arkforge-core generate --model FILE --prompt-tokens \"1,2,3\" [--max-tokens N]\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { usage(); return 1; }
+    if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "version") == 0) {
+        printf("%s\n", ARK_VERSION);
+        return 0;
+    }
+    if (strcmp(argv[1], "create") == 0) return ark_cmd_create(argc, argv);
+    if (strcmp(argv[1], "info") == 0) return ark_cmd_info(argc, argv);
+    if (strcmp(argv[1], "train") == 0) return ark_cmd_train(argc, argv);
+    if (strcmp(argv[1], "generate") == 0) return ark_cmd_generate(argc, argv);
+    usage();
+    return 1;
+}

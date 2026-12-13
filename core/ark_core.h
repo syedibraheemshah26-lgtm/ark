@@ -1,0 +1,240 @@
+/*
+ * ArkForge core — Attention Routing Kernels (Ark) engine.
+ *
+ * Portable C11. No BLAS, no PyTorch, no CUDA. Weights live in a flat
+ * mmap'd .arkmodel file and are streamed through a ping-pong buffer.
+ */
+#ifndef ARK_CORE_H
+#define ARK_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#define ARK_VERSION "1.0.0"
+#define ARK_MAGIC "ARKMDL01"
+#define ARK_MAX_TENSORS 512
+#define ARK_NAME_LEN 32
+#define ARK_MAX_DIMS 4
+#define ARK_TILE_BYTES (2u * 1024u * 1024u)
+#define ARK_FLAG_FP32_IO 1u
+#define ARK_FLAG_FP32_ALL 2u
+
+enum {
+    ARK_Q_TERNARY = 0, /* 1.58-bit: -1/0/+1, 5 per byte */
+    ARK_Q_INT4    = 1, /* 4-bit: -8..7, 2 per byte     */
+    ARK_Q_FP32    = 2  /* unquantized master tensor    */
+};
+
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t n_tensors;
+
+    uint32_t d_model;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t d_ff;
+    uint32_t n_phys_layers;
+    uint32_t n_loops_max;
+    uint32_t vocab_size;
+    uint32_t max_seq;
+
+    uint32_t quant;
+    uint32_t flags;
+    uint32_t kl_samples;
+    uint32_t cur_loops;
+    uint32_t cur_ctx;
+    uint32_t lora_rank;
+
+    float retention_target;
+    float router_tau;
+    float lr;
+    float budget_lambda;
+    float kl_weight;
+    float budget_weight;
+
+    uint64_t train_steps;
+    uint64_t train_tokens;
+    uint64_t rng_seed;
+    uint64_t created_unix;
+
+    uint32_t reserved[8];
+} ark_header_t;
+
+typedef struct {
+    char     name[ARK_NAME_LEN];
+    uint32_t ndim;
+    uint32_t dims[ARK_MAX_DIMS];
+    uint32_t quant;
+    uint32_t row_len;      /* columns per row (for scale lookup) */
+    uint64_t n_elem;
+    uint64_t data_off;     /* packed data offset */
+    uint64_t packed_bytes;
+    uint64_t scale_off;    /* fp32 scale per row, 0 for fp32 tensors */
+    uint32_t scale_count;
+    uint32_t flags;
+} ark_tensor_entry_t;
+
+typedef struct {
+    ark_header_t         hdr;
+    ark_tensor_entry_t   tensors[ARK_MAX_TENSORS];
+    int                  n_tensors;
+    uint8_t             *map;
+    size_t               map_size;
+    int                  fd;
+    int                  writable;
+    char                 path[512];
+    int8_t              *mm_buf[2];   /* reusable unpack buffers for streaming matmul */
+    size_t               mm_cap;
+} ark_model_t;
+
+/* Ping-pong tile streamer. */
+typedef struct {
+    ark_model_t        *m;
+    ark_tensor_entry_t *t;
+    size_t              rows;
+    size_t              cols;
+    size_t              stride;
+    size_t              tile_rows;
+    size_t              n_tiles;
+    size_t              cur;
+    size_t              front_row0;
+    size_t              front_rows;
+    int8_t             *codes[2];
+    size_t              codes_cap;
+    int                 front;
+} ark_stream_t;
+
+typedef struct {
+    int      tensor;
+    uint32_t row_start;
+    uint32_t row_count;
+} ark_tile_ref_t;
+
+typedef struct {
+    ark_tile_ref_t *v;
+    size_t          n;
+} ark_tile_list_t;
+
+/* ---- ark_stream.c ---------------------------------------------------- */
+int  ark_model_open(ark_model_t *m, const char *path, int writable);
+void ark_model_close(ark_model_t *m);
+int  ark_model_flush(ark_model_t *m);
+ark_tensor_entry_t *ark_tensor_find(ark_model_t *m, const char *name);
+float *ark_tensor_f32(ark_model_t *m, ark_tensor_entry_t *t);
+size_t ark_tensor_rows(const ark_tensor_entry_t *t);
+size_t ark_tensor_cols(const ark_tensor_entry_t *t);
+
+int  ark_model_create(const char *path, ark_header_t *hdr, int verbose);
+int  ark_preset_config(const char *name, ark_header_t *hdr);
+
+void ark_madvise_drop(void *p, size_t n);
+double ark_rss_mb(void);
+double ark_now_sec(void);
+uint64_t ark_unix_time(void);
+
+int  ark_tiles_build(ark_model_t *m, size_t tile_bytes, ark_tile_list_t *out);
+void ark_tiles_free(ark_tile_list_t *tl);
+int  ark_tile_shift(ark_model_t *m, const ark_tile_ref_t *r, int mult,
+                    uint64_t seed, uint64_t step);
+int  ark_tile_finish(ark_model_t *m, const ark_tile_ref_t *r, float lr,
+                     uint64_t seed, uint64_t step, float dloss);
+
+/* ---- ark_math.c ------------------------------------------------------ */
+size_t ark_row_stride(int quant, size_t cols);
+int    ark_code_min(int quant);
+int    ark_code_max(int quant);
+int    ark_unpack_code(const uint8_t *row, int quant, size_t col);
+void   ark_pack_code(uint8_t *row, int quant, size_t col, int code);
+void   ark_unpack_tile(const ark_model_t *m, const ark_tensor_entry_t *t,
+                       size_t row0, size_t nrows, int8_t *out);
+float  ark_row_scale(const ark_model_t *m, const ark_tensor_entry_t *t, size_t row);
+void   ark_embed_row(const ark_model_t *m, const ark_tensor_entry_t *t,
+                     size_t row, float *out);
+
+void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y);
+void ark_matmul_f32(const float *w, const float *x, float *y, size_t rows, size_t cols);
+void ark_matmul_f32_nt(const float *w, const float *x, float *y, size_t rows, size_t cols);
+void ark_rmsnorm(const float *x, const float *w, float *y, size_t d);
+float ark_dot(const float *a, const float *b, size_t n);
+float ark_sigmoidf(float x);
+float ark_siluf(float x);
+float ark_phi(float x);
+float ark_softmax_topk(const float *logits, size_t n, float temp, int top_k,
+                       uint64_t *rng);
+
+uint64_t ark_splitmix64(uint64_t x);
+int ark_sign_at(uint64_t seed, uint64_t step, uint64_t tile, uint64_t elem);
+int ark_z_at(uint64_t seed, uint64_t step, uint64_t tile, uint64_t elem, int sparse);
+
+/* ---- ark_train.c ----------------------------------------------------- */
+typedef struct {
+    int      cap;
+    int      count;
+    float   *k;
+    float   *v;
+    float   *lpos;
+    int     *pos;
+} ark_kv_t;
+
+typedef struct {
+    int      K, K_max, L, KH, H, dh, d, ff, vocab, ctx, ctx_max;
+    float   *S;      /* [K*L*KH*dh*dh] */
+    float   *z;      /* [K*L*KH*dh]    */
+    float   *logf;   /* [K*L*KH]       */
+    ark_kv_t *kv;    /* [K*L*KH]       */
+
+    float   *x, *h, *q, *k, *v, *qlin, *klin;
+    float   *attn, *tmp, *ff1, *ff3, *logits;
+    float   *qexp, *kexp, *qphi, *kphi, *num_lin, *num_exp;
+    float   *lora_tmp, *lora_q, *lora_k;
+
+    int      step_retained;
+    int      step_total;
+    long long retained_total;
+    long long entries_total;
+
+    /* router distillation buffers (loop 0) */
+    int      kl_on;
+    int      kl_T;
+    int      kl_cap;
+    int      kl_Q;
+    int      kl_layers;
+    int     *kl_sample_pos; /* [kl_Q] */
+    float   *kl_kexp;       /* [L*T*KH*dh] */
+    float   *kl_klin;       /* [L*T*KH*dh] */
+    float   *kl_v;          /* [L*T*KH*dh] */
+    float   *kl_p;          /* [L*T*KH]    */
+    float   *kl_r;          /* [L*T*KH]    */
+    float   *kl_logf;       /* [L*T*KH]    */
+    float   *kl_qexp;       /* [L*Q*H*dh]  */
+    float   *kl_qlin;       /* [L*Q*H*dh]  */
+} ark_fwd_t;
+
+ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on);
+void       ark_fwd_free(ark_fwd_t *f);
+void       ark_fwd_reset(ark_fwd_t *f, int K, int ctx, int kl_on);
+int        ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos);
+float      ark_forward_loss(ark_model_t *m, ark_fwd_t *f, const int32_t *tokens,
+                            int B, int T, int K, float *kl_out, float *ret_out);
+float      ark_router_kl(ark_model_t *m, ark_fwd_t *f, int T, int Q);
+int        ark_generate(ark_model_t *m, ark_fwd_t *f, const int32_t *prompt,
+                        int np, int max_new, float temp, int top_k,
+                        int32_t *out, int *out_n, int *trace_keep,
+                        int *trace_total, uint64_t seed);
+float      ark_mezo_step(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
+                         const int32_t *tokens, int B, int T, int K,
+                         float lr, uint64_t seed, uint64_t step,
+                         float *kl_out, float *ret_out);
+
+/* ---- main.c ---------------------------------------------------------- */
+int ark_cmd_create(int argc, char **argv);
+int ark_cmd_info(int argc, char **argv);
+int ark_cmd_train(int argc, char **argv);
+int ark_cmd_generate(int argc, char **argv);
+
+#endif /* ARK_CORE_H */
