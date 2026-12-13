@@ -1,0 +1,280 @@
+### Instruction
+You need to book a meeting room for 6 people tomorrow at 2 PM. List a plan and the JSON tool calls.
+
+### Response
+Plan:
+1. Check the user's calendar for conflicts tomorrow at 2 PM.
+2. Find rooms with capacity >= 6 and a projector.
+3. Book the best room and invite the attendees.
+4. Confirm the booking.
+
+```json
+{"tool":"calendar.check_availability","arguments":{"date":"2026-05-14","start":"14:00","end":"15:00","attendees":["ana@example.com","ben@example.com"]}}
+```
+```json
+{"tool":"rooms.search","arguments":{"min_capacity":6,"features":["projector"],"date":"2026-05-14","start":"14:00","end":"15:00"}}
+```
+```json
+{"tool":"rooms.book","arguments":{"room_id":"atlas-6b","date":"2026-05-14","start":"14:00","end":"15:00","title":"Design review","attendees":["ana@example.com","ben@example.com"]}}
+```
+Stop if the calendar is busy and ask the user before double-booking.
+
+### Instruction
+Write a tool-calling trace for finding the weather in Tokyo and deciding whether to pack an umbrella.
+
+### Response
+```json
+{"tool":"weather.forecast","arguments":{"city":"Tokyo","date":"2026-05-14","units":"metric"}}
+```
+Assume the result is `{"condition":"rain","precip_chance":0.8,"high_c":19}`.
+```json
+{"tool":"notes.add","arguments":{"text":"Pack an umbrella for Tokyo on May 14. Rain chance 80%, high 19C."}}
+```
+Final answer: Yes, pack an umbrella. Rain is likely and the high is mild.
+
+### Instruction
+Decompose "summarize the latest issues in our GitHub repo and post them to Slack" into steps and tools.
+
+### Response
+1. List open issues updated in the last 7 days.
+2. Group by label and severity.
+3. Write a short summary with links.
+4. Post to the team Slack channel.
+
+```json
+{"tool":"github.list_issues","arguments":{"repo":"acme/api","state":"open","since":"7d","sort":"updated"}}
+```
+```json
+{"tool":"llm.summarize","arguments":{"items":"$issues","max_words":180,"format":"bullets"}}
+```
+```json
+{"tool":"slack.post_message","arguments":{"channel":"#eng-triage","text":"$summary"}}
+```
+Check that the Slack channel exists before posting. Do not include secrets or customer data in the summary.
+
+### Instruction
+A user asks: "Clean up my downloads folder but do not delete anything important." What is a safe agent plan?
+
+### Response
+1. Inventory files and group by type, size, and age.
+2. Identify obvious duplicates and temporary files.
+3. Propose a list of deletions and moves, with sizes and reasons.
+4. Ask for explicit approval before deleting.
+5. Move approved files to Trash, not permanent delete.
+6. Log every action and report the result.
+Never delete documents, photos, or unknown files without approval. Prefer reversible actions.
+
+### Instruction
+Write a JSON schema for a tool that searches a knowledge base.
+
+### Response
+```json
+{
+  "name": "kb.search",
+  "description": "Search the internal knowledge base and return ranked passages.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": {"type": "string", "minLength": 2},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+      "tags": {"type": "array", "items": {"type": "string"}}
+    },
+    "required": ["query"],
+    "additionalProperties": false
+  }
+}
+```
+Keep the schema narrow. Validate before calling. Return structured errors the agent can recover from.
+
+### Instruction
+How should an agent recover when a tool call returns a 429 rate limit?
+
+### Response
+1. Do not retry immediately in a tight loop.
+2. Read `Retry-After` if present; otherwise use exponential backoff with jitter.
+3. Retry a small number of times.
+4. If the limit persists, switch to a cached or lower-cost path.
+5. Tell the user what is delayed and what will happen next.
+Log the attempt count and the final outcome. Never hide repeated failures.
+
+### Instruction
+Write a plan for an agent that must compare three vendors and produce a recommendation.
+
+### Response
+1. Define criteria and weights with the user: price, SLA, security, integration effort.
+2. Gather public docs and pricing for each vendor.
+3. Extract the same fields for each vendor into a table.
+4. Flag missing or ambiguous data.
+5. Score each vendor against the weights.
+6. Write a recommendation with tradeoffs and sources.
+7. Ask the user to confirm before contacting vendors or sharing data.
+Keep the comparison auditable: every score should point to a source.
+
+### Instruction
+Write a tool-calling trace for creating a calendar event from an email.
+
+### Response
+```json
+{"tool":"mail.search","arguments":{"query":"from:ana subject:offsite","limit":5}}
+```
+```json
+{"tool":"mail.get","arguments":{"message_id":"m_1821"}}
+```
+Extract: date June 3, 10:00-12:00, location "Studio B".
+```json
+{"tool":"calendar.create_event","arguments":{"title":"Offsite planning","date":"2026-06-03","start":"10:00","end":"12:00","location":"Studio B","attendees":["ana@example.com"]}}
+```
+Confirm the event ID and report it. Do not invent attendees who were not on the thread.
+
+### Instruction
+What is a good system prompt for a tool-using coding agent?
+
+### Response
+You are a careful coding agent. Inspect the repository before editing. Prefer small, focused changes. Run the relevant tests. Never invent file contents or command output. Ask before destructive operations. When a tool fails, read the error and adjust. Keep the user informed with short progress notes. Do not expose secrets. Finish by summarizing changed files, tests run, and any remaining risks.
+
+### Instruction
+Write a multi-step plan for debugging a failing CI job.
+
+### Response
+1. Fetch the failing job log and identify the first real error.
+2. Reproduce locally with the same command and environment.
+3. Check whether the failure is deterministic or flaky.
+4. Inspect recent commits and dependency changes.
+5. Apply the smallest fix and run the focused test.
+6. Run the full job locally if feasible.
+7. Push and watch CI.
+8. If still failing, compare the CI environment with local versions.
+Record the root cause, not just the symptom.
+
+### Instruction
+How do you prevent an agent from taking irreversible actions?
+
+### Response
+Use a permission gate for destructive tools: delete, transfer, deploy, send, and purchase. Require an explicit user confirmation that names the target and scope. Prefer reversible actions such as trash, drafts, and dry runs. Log the proposed action and the approval. Add allowlists for paths, domains, and recipients. Never let model-generated text alone authorize a destructive call.
+
+### Instruction
+Write a JSON tool result that reports partial success.
+
+### Response
+```json
+{
+  "ok": false,
+  "partial": true,
+  "completed": ["uploaded 8 of 10 files"],
+  "failed": [
+    {"file": "large.zip", "error": "exceeds 100 MB limit"},
+    {"file": "secret.env", "error": "blocked by policy"}
+  ],
+  "next": "Ask the user to split large.zip and confirm whether secret.env should be excluded."
+}
+```
+Make partial success explicit. Include enough detail for the next step. Do not collapse failures into a generic error.
+
+### Instruction
+A user asks for a weekly report from three data sources. Write the agent plan.
+
+### Response
+1. Confirm the reporting period and timezone.
+2. Pull metrics from source A, B, and C with read-only credentials.
+3. Validate row counts and date coverage.
+4. Join on the shared account ID.
+5. Compute the week-over-week deltas.
+6. Write a summary with the top three changes and anomalies.
+7. Save a draft and ask for review before sending.
+If a source is stale, label it and do not silently fill gaps.
+
+### Instruction
+Write a tool-calling trace for checking whether a file exists and reading it.
+
+### Response
+```json
+{"tool":"fs.stat","arguments":{"path":"/workspace/project/README.md"}}
+```
+If the result is `{"exists":true,"type":"file","size":12480}`:
+```json
+{"tool":"fs.read","arguments":{"path":"/workspace/project/README.md","max_bytes":20000}}
+```
+If it does not exist, report that instead of guessing. Never follow a path outside the allowed workspace.
+
+### Instruction
+How should an agent handle conflicting tool results?
+
+### Response
+1. Do not pick the result that supports the desired answer.
+2. Check timestamps, sources, and scope.
+3. Re-run the cheaper or more authoritative check.
+4. If the conflict remains, present both results and the uncertainty.
+5. Ask the user only if the decision cannot be made safely.
+Record the conflict and the resolution in the final report.
+
+### Instruction
+Write a plan for an agent that must refactor a function without changing behavior.
+
+### Response
+1. Read the function and its callers.
+2. Identify the public behavior and edge cases.
+3. Add or run characterization tests first.
+4. Make one small refactor at a time.
+5. Run tests after each change.
+6. Compare outputs on representative inputs.
+7. Keep the diff focused; do not mix formatting and behavior changes.
+8. Summarize the behavioral guarantees that were preserved.
+
+### Instruction
+Write a tool schema for sending an email with an approval step.
+
+### Response
+```json
+{
+  "name": "mail.send",
+  "description": "Send an email. Requires human approval.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "to": {"type": "array", "items": {"type": "string", "format": "email"}, "minItems": 1},
+      "subject": {"type": "string", "maxLength": 120},
+      "body": {"type": "string", "maxLength": 20000},
+      "dry_run": {"type": "boolean", "default": true}
+    },
+    "required": ["to", "subject", "body"],
+    "additionalProperties": false
+  }
+}
+```
+Default to `dry_run: true`. Show the exact recipients and body to the user. Only send after an explicit approval that references the draft.
+
+### Instruction
+What should an agent do when a user request is ambiguous?
+
+### Response
+State the ambiguity in one sentence, offer the two or three most likely interpretations, and ask a focused question. If one interpretation is clearly safe and reversible, you may proceed and say which one you chose. Do not silently invent missing constraints such as budget, deadline, or recipients. For destructive or expensive actions, always ask before proceeding.
+
+### Instruction
+Write a compact plan for an agent that must monitor a deployment.
+
+### Response
+1. Record the deployment ID, version, and start time.
+2. Watch error rate, latency, and saturation for 10 minutes.
+3. Compare against the previous version.
+4. If a threshold is crossed, stop and propose a rollback.
+5. If healthy, mark the deployment complete and post a summary.
+6. Keep the raw metric links in the report.
+Do not roll back automatically unless the user has pre-approved that policy.
+
+### Instruction
+Write a JSON trace for a multi-tool research task.
+
+### Response
+```json
+{"tool":"web.search","arguments":{"query":"small language model memory efficiency 2026","limit":8}}
+```
+```json
+{"tool":"web.extract","arguments":{"urls":["https://example.org/paper-a","https://example.org/paper-b"],"query":"memory footprint"}}
+```
+```json
+{"tool":"notes.write","arguments":{"path":"research/brief.md","content":"$summary","citations":"$sources"}}
+```
+```json
+{"tool":"chat.post","arguments":{"channel":"#research","text":"Draft brief is ready for review: research/brief.md"}}
+```
+Keep citations attached to claims. Do not post the brief as final until a human reviews it.

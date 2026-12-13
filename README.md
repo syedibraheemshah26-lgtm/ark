@@ -95,18 +95,31 @@ You choose the **virtual parameter target**; ArkForge solves for the physical sh
 
 ### Training scopes
 
-The dashboard ships six bundled offline corpora in `data/scopes/`:
+The dashboard ships **38 bundled offline scopes** in `data/scopes/`, grouped into six collapsible category pills:
 
-| Scope | What it trains |
+| Category | Built-in scopes |
 |---|---|
-| **Reasoning & Logic** | step-by-step deduction, arithmetic, chain-of-thought |
-| **Coding & Algorithms** | Python, C, JavaScript, clean functions, debugging |
-| **UI/UX & Web Design** | semantic HTML, modern CSS, layouts, accessibility |
-| **3D Web & Shaders** | Three.js, WebGL, spatial math, CSS 3D transforms |
-| **Agentic Tool-Use** | planning, JSON tool calls, multi-step task decomposition |
-| **General Knowledge** | clear writing, explanations, reading comprehension |
+| **Reasoning** | Chain-of-Thought, Mathematics & Proofs, Symbolic Logic, Critical Thinking, Scientific Reasoning, Planning & Strategy |
+| **Coding** | Python, C/C++ Systems, JavaScript/TypeScript, Algorithms, Debugging & Code Review, SQL, APIs & Backend, Terminal/Bash |
+| **Design & 3D** | UI/UX Systems, HTML/CSS, Web Animations, Three.js/WebGL, GLSL Shaders, Game Mechanics, SVG & Generative Art |
+| **Agents** | Agentic Tool-Use, JSON & Structured Outputs, Workflow Planning, RAG & Context Synthesis, Prompt & Instruction Following |
+| **Writing** | General Knowledge, Clear Explanations, Storytelling, Technical Docs, Summarization & Editing, Multilingual Translation |
+| **Science & More** | Physics & Engineering, Biology & Chemistry, Finance & Economics, Cybersecurity & Networking, Product & Startup, Study & Exam Prep |
 
-Scopes can be changed after creation while training is paused. The tokenizer and `tokens.bin` are rebuilt automatically, and per-scope step/token counts are preserved. If **Auto-fetch fresh examples** is enabled and the machine is online, ArkForge appends a small stream of public Hugging Face rows for the selected scopes; otherwise it stays fully offline.
+Use the live search box to filter the library. If you type a domain that is not listed, ArkForge offers **+ Add Custom Scope: '<query>'**; custom scopes persist in your ArkForge home and get an offline seed pack immediately.
+
+### Autonomous Data Scout
+
+When **Auto-fetch fresh examples** is enabled, the Data Scout searches public sources with the Python standard library only:
+
+- Hugging Face Hub dataset search and datasets-server rows
+- GitHub public repositories, READMEs, and code search when a token is available
+- StackExchange Q&A, Wikipedia extracts, and arXiv abstracts
+- A lightweight general-web tutorial extractor
+
+Results are cleaned, deduplicated with SHA-256, and appended to the bundled seed text. The scout always has an offline fallback, so Termux and rate-limited machines keep training. The **Data Scout feed** in the training panel shows the current source and queued examples.
+
+Datasets are assembled in a rolling UTF-8 buffer capped at **20 MB**. When the cap is reached, the oldest chunks are dropped and the newest tail is kept; `tokens.bin` is capped at 20 MB (5,000,000 int32 tokens) by the same policy. Scopes can be changed after creation while training is paused. The tokenizer and token stream are rebuilt automatically, and per-scope step/token counts are preserved.
 
 > **Honest note:** MeZO is sample-inefficient. Instant Demo is the fast way to see the loop work: it uses a character tokenizer and a small FP32 model, so the loss drops visibly in seconds, but it only learns spelling and local rhythm. Large models are real, streamable `.arkmodel` files, but CPU training is slow: expect seconds to minutes per step at 256-token context. Quantized models use coarse sign updates on packed codes; FP32 Instant Demo uses smooth MeZO updates.
 

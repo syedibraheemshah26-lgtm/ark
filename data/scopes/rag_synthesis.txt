@@ -1,0 +1,48 @@
+# RAG & Context Synthesis
+
+## Scope
+Retrieval, grounding, citations, and context compression.
+
+This seed pack gives a small offline model enough examples to learn the
+vocabulary, structure, and habits of RAG & Context Synthesis. It is intentionally compact:
+short explanations, concrete examples, and practice prompts.
+
+## Core ideas
+- Start with the goal: what should a reader or program be able to do after
+  learning retrieval augmented generation?
+- Name the important concepts, then connect each one to a small example.
+- Check the result against an edge case instead of trusting the first answer.
+- Explain the reasoning in plain language and keep the final step explicit.
+
+## Worked example
+Ask a simple question about retrieval augmented generation. State the assumptions, choose one method,
+and carry it through one step at a time. Write down the intermediate result.
+If two answers disagree, compare the assumptions before changing the method.
+Finish with a short verification: a counterexample, a unit test, or a second
+calculation.
+
+## Practice
+1. Define retrieval augmented generation in one sentence.
+2. Work through a small example and label every step.
+3. Find one common mistake and describe how to detect it.
+4. Turn the example into a checklist another person can follow.
+5. Explain the same idea to a beginner using an everyday analogy.
+
+## Notes
+Prefer precise, testable statements. Cite a source when one is available. Keep
+examples small enough to verify by hand, and separate facts from guesses.
+
+## Structured output sketch
+```json
+{
+  "task": "retrieval augmented generation",
+  "plan": ["inspect", "act", "verify"],
+  "tool": "search",
+  "arguments": {"query": "retrieval augmented generation"},
+  "done": false
+}
+```
+
+A reliable agent states the goal, chooses one tool, records the observation,
+and stops when the success condition is met. Validate JSON before using it and
+keep a fallback path when a tool fails.

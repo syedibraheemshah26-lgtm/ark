@@ -9,6 +9,13 @@
   const S = {
     models: [],
     scopes: [],
+    categories: [],
+    scopeQuery: "",
+    scopeCategory: "all",
+    newScopeQuery: "",
+    newScopeCategory: "all",
+    scout: null,
+    scoutActive: false,
     selectedId: null,
     selected: null,
     selectedScopes: [],
@@ -18,7 +25,7 @@
     lastChat: null,
     busy: false,
     newTarget: 1_000_000,
-    newScopes: ["general"],
+    newScopes: ["general_knowledge"],
     estimate: null,
     health: null,
     lastStep: 0,
@@ -87,10 +94,6 @@
     toastTimer = setTimeout(() => { el.className = "toast " + kind; }, 3600);
   }
 
-  function scopeLabel(id) {
-    const s = S.scopes.find((x) => x.id === id);
-    return s ? s.label : id;
-  }
   function statusClass(st) {
     if (st === "pausing" || st === "stopping") return st;
     if (st === "training") return "training";
@@ -282,22 +285,114 @@
   }
 
   // ---------------------------------------------------------------- scopes
-  function scopeCards(selected, disabled) {
-    return S.scopes.map((s) => {
+  const DEFAULT_CATEGORIES = [
+    { id: "all", label: "All", icon: "✦" },
+    { id: "reasoning", label: "Reasoning", icon: "🧠" },
+    { id: "coding", label: "Coding", icon: "💻" },
+    { id: "design", label: "Design & 3D", icon: "🎨" },
+    { id: "agents", label: "Agents", icon: "🤖" },
+    { id: "writing", label: "Writing", icon: "✍️" },
+    { id: "science", label: "Science & More", icon: "🔬" },
+  ];
+
+  const LEGACY_LABELS = {
+    reasoning: "Step-by-Step Chain-of-Thought",
+    coding: "Python & Scripting",
+    uiux: "UI/UX Design Systems",
+    web3d: "3D Web (Three.js & WebGL)",
+    agentic: "Agentic Tool-Use & Function Calling",
+    general: "General Knowledge & Q&A",
+  };
+  function scopeById(id) {
+    return S.scopes.find((x) => x.id === id) || null;
+  }
+  function scopeLabel(id) {
+    if (LEGACY_LABELS[id]) return LEGACY_LABELS[id];
+    const s = scopeById(id);
+    return s ? s.label : id;
+  }
+  function categoryLabel(id) {
+    const c = (S.categories.length ? S.categories : DEFAULT_CATEGORIES).find((x) => x.id === id);
+    return c ? c.label : "";
+  }
+  function visibleScopes() {
+    return S.scopes.filter((s) => !s.hidden);
+  }
+  function scopeMatches(s, query) {
+    if (!query) return true;
+    const q = query.toLowerCase();
+    return [s.label, s.blurb, s.id, ...(s.keywords || [])]
+      .join(" ").toLowerCase().includes(q);
+  }
+  function scopeCards(selected, disabled, query = "", category = "all") {
+    const list = visibleScopes().filter((s) => {
+      if (category !== "all" && s.category !== category) return false;
+      return scopeMatches(s, query);
+    });
+    if (!list.length) {
+      return `<div class="scope-empty">No scopes match that search. Type a new domain above to create one.</div>`;
+    }
+    return list.map((s) => {
       const on = selected.includes(s.id);
       return `<button class="scope-card ${on ? "selected" : ""}" data-scope="${esc(s.id)}" type="button" ${disabled ? "disabled" : ""} aria-pressed="${on}">
         <span class="s-icon">${esc(s.icon)}</span>
-        <span class="s-body"><span class="s-name">${esc(s.label)}</span><span class="s-blurb">${esc(s.blurb)}</span></span>
+        <span class="s-body"><span class="s-name">${esc(s.label)}</span><span class="s-blurb">${esc(s.blurb)}</span><span class="s-cat">${esc(categoryLabel(s.category) || "Custom")}</span></span>
         <span class="s-check"></span>
       </button>`;
     }).join("");
   }
 
+  function renderCategories(prefix, category) {
+    const id = prefix ? `${prefix}ScopeCategories` : "scopeCategories";
+    const cats = S.categories.length ? S.categories : DEFAULT_CATEGORIES;
+    $("#" + id).innerHTML = cats.map((c) =>
+      `<button class="scope-cat ${category === c.id ? "active" : ""}" data-cat="${esc(c.id)}" type="button">${esc(c.icon)} ${esc(c.label)}</button>`
+    ).join("");
+  }
+
+  function renderActiveScopes(prefix, selected) {
+    const id = prefix ? `${prefix}ActiveScopes` : "activeScopes";
+    const el = $("#" + id);
+    if (!selected.length) {
+      el.innerHTML = `<span class="hint">No active scopes yet — pick one below.</span>`;
+      return;
+    }
+    el.innerHTML = selected.map((sid) => {
+      const s = scopeById(sid);
+      const label = scopeLabel(sid);
+      return `<span class="active-scope"><span class="a-icon">${esc(s?.icon || "✨")}</span>${esc(label)}<button type="button" data-remove-scope="${esc(sid)}" aria-label="Remove ${esc(label)}">×</button></span>`;
+    }).join("");
+  }
+
+  function renderScopeAdd(prefix, selected, query, category) {
+    const wrap = $("#" + (prefix ? `${prefix}ScopeAddWrap` : "scopeAddWrap"));
+    const btn = $("#" + (prefix ? `${prefix}ScopeAddBtn` : "scopeAddBtn"));
+    const exact = visibleScopes().some((s) => s.label.toLowerCase() === query.trim().toLowerCase());
+    if (!query.trim() || exact) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    btn.textContent = `+ Add Custom Scope: '${query.trim()}'`;
+    btn.dataset.customQuery = query.trim();
+  }
+
+  function renderScopeLibrary(prefix, selected, disabled) {
+    const query = prefix ? S.newScopeQuery : S.scopeQuery;
+    const category = prefix ? S.newScopeCategory : S.scopeCategory;
+    const searchId = prefix ? `${prefix}ScopeSearch` : "scopeSearch";
+    const input = $("#" + searchId);
+    if (document.activeElement !== input) input.value = query;
+    renderCategories(prefix, category);
+    renderActiveScopes(prefix, selected);
+    const gridId = prefix ? `${prefix}ScopeGrid` : "scopeGrid";
+    $("#" + gridId).innerHTML = scopeCards(selected, disabled, query, category);
+    renderScopeAdd(prefix, selected, query, category);
+  }
+
   function renderTrainScopes(m, full) {
+    if (!m) return;
     const busy = ["training", "pausing", "stopping"].includes(m.status);
     if (!S.scopeDirty) S.selectedScopes = [...(m.scopes || [])];
-    $("#scopeGrid").innerHTML = scopeCards(S.selectedScopes, busy);
-    $("#scopeHint").textContent = busy ? "Pause training to edit scopes" : "Click to select or deselect";
+    renderScopeLibrary("", S.selectedScopes, busy);
+    $("#scopeHint").textContent = busy ? "Pause training to edit scopes" : "Search, filter, or add a custom domain";
     $("#scopeStatus").textContent = S.scopeDirty ? "Unsaved scope changes" : `Active: ${(m.scopes || []).map(scopeLabel).join(" + ") || "none"}`;
     $("#applyScopesBtn").hidden = !S.scopeDirty || busy;
     $("#trainOnline").checked = !!m.online;
@@ -314,6 +409,43 @@
     renderTrainScopes(S.selected, false);
   }
 
+  async function createCustomScope(label, prefix) {
+    label = String(label || "").trim();
+    if (!label) {
+      label = window.prompt("Name the new scope (for example: Rust Embedded or Blender Python):") || "";
+      label = label.trim();
+    }
+    if (!label) return;
+    const online = prefix ? !!$("#onlineToggle")?.checked : !!$("#trainOnline")?.checked;
+    try {
+      const r = await api("/api/scopes/custom", {
+        method: "POST",
+        body: JSON.stringify({ label, online }),
+      });
+      const catalog = r.catalog || {};
+      S.scopes = catalog.scopes || S.scopes;
+      S.categories = catalog.categories || S.categories;
+      const sid = r.scope.id;
+      if (prefix) {
+        if (!S.newScopes.includes(sid)) S.newScopes.push(sid);
+        S.newScopeQuery = "";
+        S.newScopeCategory = "all";
+        renderNewScopes();
+      } else {
+        if (!S.selectedScopes.includes(sid)) S.selectedScopes.push(sid);
+        S.scopeQuery = "";
+        S.scopeCategory = "all";
+        markScopeDirty();
+      }
+      if (r.scout && S.selected) S.selected.scout = r.scout;
+      if (r.scout && r.scout.active) S.scoutActive = true;
+      renderScout(r.scout);
+      toast(`Custom scope ready: ${r.scope.label} · Data Scout queued`, "ok");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+
   $("#scopeGrid").addEventListener("click", (e) => {
     const card = e.target.closest("[data-scope]");
     if (!card || card.disabled) return;
@@ -322,6 +454,54 @@
     else S.selectedScopes.push(id);
     markScopeDirty();
   });
+
+  $("#newScopeGrid").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-scope]");
+    if (!card) return;
+    const id = card.dataset.scope;
+    if (S.newScopes.includes(id)) S.newScopes = S.newScopes.filter((x) => x !== id);
+    else S.newScopes.push(id);
+    renderNewScopes();
+  });
+
+  function bindScopeTools(prefix) {
+    const search = $("#" + (prefix ? `${prefix}ScopeSearch` : "scopeSearch"));
+    const cats = $("#" + (prefix ? `${prefix}ScopeCategories` : "scopeCategories"));
+    const active = $("#" + (prefix ? `${prefix}ActiveScopes` : "activeScopes"));
+    const add = $("#" + (prefix ? `${prefix}ScopeAddBtn` : "scopeAddBtn"));
+    const newBtn = $("#" + (prefix ? `${prefix}ScopeNewBtn` : "scopeNewBtn"));
+    search.addEventListener("input", () => {
+      if (prefix) S.newScopeQuery = search.value;
+      else S.scopeQuery = search.value;
+      if (prefix) renderNewScopes();
+      else renderTrainScopes(S.selected, false);
+    });
+    cats.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-cat]");
+      if (!b) return;
+      if (prefix) S.newScopeCategory = b.dataset.cat;
+      else S.scopeCategory = b.dataset.cat;
+      if (prefix) renderNewScopes();
+      else renderTrainScopes(S.selected, false);
+    });
+    active.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-remove-scope]");
+      if (!b) return;
+      const id = b.dataset.removeScope;
+      if (prefix) {
+        S.newScopes = S.newScopes.filter((x) => x !== id);
+        renderNewScopes();
+      } else {
+        S.selectedScopes = S.selectedScopes.filter((x) => x !== id);
+        markScopeDirty();
+      }
+    });
+    add.addEventListener("click", () => createCustomScope(add.dataset.customQuery || search.value, prefix));
+    newBtn.addEventListener("click", () => createCustomScope(search.value.trim(), prefix));
+  }
+
+  bindScopeTools("");
+  bindScopeTools("new");
 
   async function applyScopes() {
     if (!S.selected || !S.scopeDirty) return;
@@ -339,6 +519,7 @@
       S.scopeDirty = false;
       S.startLoss = meta.loss ?? null;
       await refreshModels();
+      renderScout(meta.scout);
       toast("Scopes updated · token stream rebuilt", "ok");
     } catch (e) {
       toast(e.message, "error");
@@ -349,6 +530,18 @@
   $("#applyScopesBtn").addEventListener("click", applyScopes);
 
   // ---------------------------------------------------------------- training
+  function renderScout(scout) {
+    const s = scout || S.scout || {};
+    S.scout = s;
+    const feed = $("#scoutFeed");
+    if (!feed) return;
+    feed.classList.toggle("active", !!s.active);
+    $("#scoutText").textContent = s.message || "Data Scout: idle";
+    const bytes = Number(s.buffer_bytes) || 0;
+    const cap = Number(s.buffer_cap) || 20 * 1024 * 1024;
+    $("#scoutBuffer").textContent = `${fmtBytes(bytes)} / ${fmtBytes(cap)} rolling`;
+  }
+
   function renderTrain(m, full) {
     $("#sizeVirtual").textContent = fmtNum(m.virtual_params);
     $("#sizeTarget").textContent = m.target_label || fmtNum(m.target_params || m.virtual_params);
@@ -363,6 +556,7 @@
     $("#expandHint").textContent = busy ? "Pause training to expand capacity without losing weights." : `You can expand up to ${m.max_target_label || "—"} without starting over.`;
 
     renderTrainScopes(m, full);
+    renderScout(m.scout || S.scout);
 
     if (full) {
       const d = m.train_defaults || {};
@@ -555,7 +749,7 @@
   function openNew() {
     $("#newModal").hidden = false;
     $("#modelName").value = "";
-    S.newScopes = ["general"];
+    S.newScopes = ["general_knowledge"];
     S.newTarget = 1_000_000;
     $("#onlineToggle").checked = false;
     $("#newCustomText").value = "";
@@ -593,16 +787,8 @@
   }
 
   function renderNewScopes() {
-    $("#newScopeGrid").innerHTML = scopeCards(S.newScopes, false);
+    renderScopeLibrary("new", S.newScopes, false);
   }
-  $("#newScopeGrid").addEventListener("click", (e) => {
-    const card = e.target.closest("[data-scope]");
-    if (!card) return;
-    const id = card.dataset.scope;
-    if (S.newScopes.includes(id)) S.newScopes = S.newScopes.filter((x) => x !== id);
-    else S.newScopes.push(id);
-    renderNewScopes();
-  });
 
   $("#newModelBtn").addEventListener("click", openNew);
   $("#emptyNewBtn").addEventListener("click", openNew);
@@ -619,7 +805,7 @@
   async function createModel() {
     if (S.busy) return;
     const name = $("#modelName").value.trim() || `${fmtNum(S.newTarget)} model`;
-    const scopes = S.newScopes.length ? [...S.newScopes] : ["general"];
+    const scopes = S.newScopes.length ? [...S.newScopes] : ["general_knowledge"];
     const text = $("#newCustomText").value;
     const online = $("#onlineToggle").checked;
     const mode = $("#newMode").value;
@@ -910,6 +1096,7 @@
     m.cur_loops = ev.loops || 1;
     m.cur_ctx = ev.ctx;
     m.last_ram_mb = Number(ev.ram_mb) || 0;
+    if (ev.scout) { m.scout = ev.scout; S.scout = ev.scout; }
     m.status = "training";
     const scopeSteps = m.scope_steps || (m.scope_steps = {});
     const scopeTokens = m.scope_tokens || (m.scope_tokens = {});
@@ -923,6 +1110,7 @@
 
     updateProgressUI(prog.progress, step, tokens, prog.eta, "training");
     renderStatusStrip(m);
+    renderScout(m.scout || ev.scout || S.scout);
     renderScopeProgress(m);
     renderSummary(m);
     updateSidebarLive();
@@ -983,7 +1171,9 @@
   function handleEvent(ev) {
     switch (ev.event) {
       case "snapshot":
+        if (ev.categories) S.categories = ev.categories;
         if (ev.scopes) { S.scopes = ev.scopes; renderNewScopes(); }
+        if (ev.scout) renderScout(ev.scout);
         if (ev.models) {
           S.models = ev.models;
           if (S.selectedId) S.selected = S.models.find((m) => m.id === S.selectedId) || S.selected;
@@ -1005,6 +1195,13 @@
         break;
       case "run_finished":
         refreshModels();
+        break;
+      case "scopes_updated":
+        if (ev.scopes) S.scopes = ev.scopes;
+        if (ev.categories) S.categories = ev.categories;
+        if (ev.scout) renderScout(ev.scout);
+        renderNewScopes();
+        if (S.selected) renderTrainScopes(S.selected, false);
         break;
       case "model_created":
       case "model_updated":
@@ -1048,6 +1245,24 @@
   }
 
   // ---------------------------------------------------------------- boot
+  async function refreshScout() {
+    try {
+      const r = await api("/api/scout");
+      const sc = r.scout;
+      if (sc && sc.active) {
+        S.scoutActive = true;
+        if (S.selected) S.selected.scout = sc;
+        renderScout(sc);
+      } else if (sc && S.scoutActive) {
+        S.scoutActive = false;
+        if (S.selected) S.selected.scout = sc;
+        renderScout(sc);
+      } else if (sc && (!S.selected || !S.selected.scout)) {
+        renderScout(sc);
+      }
+    } catch (_) { /* scout is optional */ }
+  }
+
   async function boot() {
     $("#menuBtn").addEventListener("click", () => $("#sidebar").classList.toggle("open"));
     try {
@@ -1057,6 +1272,8 @@
     try {
       const [scopes, models] = await Promise.all([api("/api/scopes"), api("/api/models")]);
       S.scopes = scopes.scopes || [];
+      S.categories = scopes.categories || [];
+      S.scout = scopes.scout || null;
       S.models = models.models || [];
       renderSidebar();
       renderNewScopes();
@@ -1067,6 +1284,8 @@
     }
     redrawCharts();
     connectSSE();
+    refreshScout();
+    setInterval(refreshScout, 5000);
   }
 
   boot();

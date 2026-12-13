@@ -108,9 +108,13 @@ def main() -> int:
 
         scopes = jreq(base + "/api/scopes")
         ids = {s["id"] for s in scopes["scopes"]}
-        assert ids == {"reasoning", "coding", "uiux", "web3d", "agentic", "general"}, ids
-        assert all(s["available"] for s in scopes["scopes"]), "offline scope corpus missing"
-        print("✓ six offline training scopes available")
+        assert {"chain_of_thought", "python_scripting", "ui_ux_design",
+                "threejs_webgl", "agentic_tools", "general_knowledge"} <= ids, ids
+        assert scopes.get("visible_count", 0) >= 38, scopes
+        cats = {c["id"] for c in scopes.get("categories", [])}
+        assert {"all", "reasoning", "coding", "design", "agents", "writing", "science"} <= cats, cats
+        assert all(s["available"] for s in scopes["scopes"] if not s.get("hidden")), "offline scope corpus missing"
+        print(f"✓ {scopes['visible_count']} offline scopes across {len(cats)-1} categories")
 
         shape = jreq(base + "/api/estimate?target=5M")
         assert 3_500_000 <= shape["virtual_params"] <= 6_500_000, shape
@@ -121,7 +125,7 @@ def main() -> int:
         cur = jreq(base + "/api/models/create", "POST", {
             "name": "Curriculum Test",
             "target_params": "1M",
-            "scopes": ["general"],
+            "scopes": ["general_knowledge"],
             "vocab": 256,
         })
         assert cur["loops_max"] >= 2, cur
@@ -161,20 +165,48 @@ def main() -> int:
         assert got, "SSE did not emit a snapshot"
         print("✓ SSE stream emits snapshot")
 
+        custom = jreq(base + "/api/scopes/custom", "POST", {
+            "label": "Rust Embedded", "online": False,
+        })
+        assert custom["scope"]["id"] == "rust_embedded", custom
+        assert custom["scope"]["available"], custom
+        catalog = jreq(base + "/api/scopes")
+        assert any(s["id"] == "rust_embedded" for s in catalog["scopes"]), catalog
+        print("✓ custom scope persists in the catalog with an offline seed")
+
+        # Verify the rolling queue keeps the newest tail and never exceeds its cap.
+        sys.path.insert(0, str(ROOT / "server"))
+        import datasets as ds
+        rb = ds.RollingBuffer(Path(home) / "rolling-check.txt", cap=1024)
+        rb.clear()
+        rb.append("old-" + ("a" * 900))
+        rb.append("new-" + ("b" * 900))
+        assert rb.stats()["bytes"] <= 1024, rb.stats()
+        assert "new-" in rb.snapshot(), "rolling buffer lost newest content"
+        print("✓ rolling dataset buffer caps at 20 MB class / newest tail retained")
+
         meta = jreq(base + "/api/models/create", "POST", {
             "name": "Smoke Test",
             "target_params": "5M",
-            "scopes": ["reasoning", "coding"],
+            "scopes": ["chain_of_thought", "python_scripting", "ui_ux_design", "rust_embedded"],
             "vocab": 512,
         })
         mid = meta["id"]
         assert meta["status"] == "ready"
-        assert meta["scopes"] == ["reasoning", "coding"]
+        assert meta["scopes"] == ["chain_of_thought", "python_scripting",
+                                  "ui_ux_design", "rust_embedded"]
         assert 3_500_000 <= meta["virtual_params"] <= 6_500_000, meta
         assert meta["disk_bytes"] > 1024
         assert meta["dataset_tokens"] > 100
+        assert 0 < meta["dataset_buffer_bytes"] <= meta["dataset_buffer_cap"] == ds.MAX_BUFFER_BYTES
+        assert meta["dataset_examples"] >= 4
+        assert meta["online"] is False
+        assert meta["scout"]["message"].startswith("Data Scout:")
         model_path = Path(home) / "models" / mid / "model.arkmodel"
         assert model_path.exists() and model_path.stat().st_size == meta["disk_bytes"]
+        scout = jreq(base + "/api/scout")["scout"]
+        assert scout["buffer_cap"] == ds.MAX_BUFFER_BYTES, scout
+        assert scout["buffer_bytes"] <= ds.MAX_BUFFER_BYTES, scout
         print(f"✓ created {mid}: {meta['physical_params']:,} physical / "
               f"{meta['virtual_params']:,} virtual, {meta['disk_bytes']/1024:.0f} KB")
 
@@ -184,20 +216,25 @@ def main() -> int:
         })
         first = wait_status(base, mid, {"completed"})
         assert int(first["steps"]) == 5, first
-        assert first["scope_steps"]["reasoning"] == 5
-        assert first["scope_steps"]["coding"] == 5
+        assert first["scope_steps"]["chain_of_thought"] == 5
+        assert first["scope_steps"]["python_scripting"] == 5
+        assert first["scope_steps"]["ui_ux_design"] == 5
+        assert first["scope_steps"]["rust_embedded"] == 5
         print("✓ trained 5 warmup steps · per-scope counters advance")
 
         jreq(base + f"/api/models/{mid}/scopes", "POST", {
-            "scopes": ["reasoning", "coding", "uiux"],
+            "scopes": ["chain_of_thought", "python_scripting", "ui_ux_design",
+                       "threejs_webgl", "rust_embedded"],
             "online": False,
         })
         scoped = jreq(base + f"/api/models/{mid}")
-        assert scoped["scopes"] == ["reasoning", "coding", "uiux"]
-        assert scoped["scope_steps"]["reasoning"] == 5
-        assert scoped["scope_steps"]["coding"] == 5
-        assert scoped["scope_steps"]["uiux"] == 0
-        print("✓ scopes can be extended while paused; history preserved")
+        assert scoped["scopes"] == ["chain_of_thought", "python_scripting",
+                                    "ui_ux_design", "threejs_webgl", "rust_embedded"]
+        assert scoped["scope_steps"]["chain_of_thought"] == 5
+        assert scoped["scope_steps"]["python_scripting"] == 5
+        assert scoped["scope_steps"]["threejs_webgl"] == 0
+        assert scoped["scope_sources"]["rust_embedded"]["source"] == "bundled"
+        print("✓ scopes across categories can be extended while paused; history preserved")
 
         jreq(base + "/api/train/resume", "POST", {
             "id": mid, "mode": "continuous", "steps": 15, "ctx": 64,
@@ -205,9 +242,10 @@ def main() -> int:
         })
         final = wait_status(base, mid, {"completed"})
         assert int(final["steps"]) == 20, final
-        assert final["scope_steps"]["reasoning"] == 20
-        assert final["scope_steps"]["coding"] == 20
-        assert final["scope_steps"]["uiux"] == 15
+        assert final["scope_steps"]["chain_of_thought"] == 20
+        assert final["scope_steps"]["python_scripting"] == 20
+        assert final["scope_steps"]["threejs_webgl"] == 15
+        assert final["scope_steps"]["rust_embedded"] == 20
         loss = final.get("loss")
         assert loss is not None and math.isfinite(float(loss)), "loss is not finite"
         peak = float(final.get("peak_ram_mb") or final.get("last_ram_mb") or 0)

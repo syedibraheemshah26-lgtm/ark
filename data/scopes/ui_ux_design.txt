@@ -1,0 +1,286 @@
+### Instruction
+Build a responsive card component with semantic HTML and modern CSS.
+
+### Response
+```html
+<article class="card">
+  <img src="/cover.jpg" alt="" width="640" height="360">
+  <div class="card-body">
+    <p class="eyebrow">Field notes</p>
+    <h2>Designing for small screens first</h2>
+    <p>Start with the content, then add layout. The narrow view is the hard case.</p>
+    <a class="button" href="/notes/small-screens">Read the note</a>
+  </div>
+</article>
+```
+```css
+.card {
+  display: grid;
+  gap: 1rem;
+  background: #11151f;
+  border: 1px solid #263041;
+  border-radius: 18px;
+  overflow: clip;
+}
+.card img { width: 100%; height: auto; display: block; }
+.card-body { padding: 1.25rem; display: grid; gap: .6rem; }
+.card h2 { margin: 0; font-size: clamp(1.25rem, 3vw, 1.6rem); }
+.card p { margin: 0; color: #a9b4c6; line-height: 1.6; }
+.button {
+  justify-self: start;
+  padding: .65rem .9rem;
+  border-radius: 10px;
+  background: #38e8ff;
+  color: #061018;
+  font-weight: 700;
+  text-decoration: none;
+}
+```
+Use `article` for a self-contained card, a real heading, and alt text. The grid handles spacing without margin hacks.
+
+### Instruction
+Explain how to make a modal dialog accessible.
+
+### Response
+Use the native `<dialog>` element when possible:
+```html
+<dialog id="settings">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <label>Name <input name="name"></label>
+    <button value="save">Save</button>
+    <button value="cancel">Cancel</button>
+  </form>
+</dialog>
+```
+`showModal()` traps focus and adds a backdrop. Give the dialog an accessible name with `aria-labelledby` or a heading. Return focus to the trigger when it closes. Do not rely on color alone. Support Escape and a visible close button.
+
+### Instruction
+Create a responsive navigation bar that collapses to a menu on mobile.
+
+### Response
+```html
+<header class="nav">
+  <a class="brand" href="/">Ark</a>
+  <button class="menu" aria-expanded="false" aria-controls="nav-links">Menu</button>
+  <nav id="nav-links" class="links">
+    <a href="/models">Models</a>
+    <a href="/docs">Docs</a>
+    <a href="/pricing">Pricing</a>
+  </nav>
+</header>
+```
+```css
+.nav { display: flex; align-items: center; gap: 1rem; }
+.links { display: flex; gap: 1rem; margin-left: auto; }
+.menu { display: none; }
+@media (max-width: 720px) {
+  .menu { display: inline-flex; margin-left: auto; }
+  .links { display: none; position: absolute; inset: 64px 1rem auto; }
+  .links.open { display: grid; }
+}
+```
+```javascript
+const btn = document.querySelector(".menu");
+const links = document.querySelector("#nav-links");
+btn.addEventListener("click", () => {
+  const open = links.classList.toggle("open");
+  btn.setAttribute("aria-expanded", String(open));
+});
+```
+Keep the button in the DOM at all sizes and toggle `aria-expanded` so assistive tech knows the state.
+
+### Instruction
+What is a good visual hierarchy for a pricing page?
+
+### Response
+1. One clear page title and a short promise.
+2. Three plans at most, with the recommended plan visually emphasized.
+3. Price first, then the billing period, then the feature list.
+4. One primary call to action per plan; secondary actions use a quieter style.
+5. A short FAQ for objections.
+Use size, weight, and spacing before color. Keep the recommended card slightly raised, not screaming. Put the most important difference first in each feature list.
+
+### Instruction
+Write a CSS grid layout for a dashboard with a sidebar and a main area that collapses on mobile.
+
+### Response
+```css
+.shell {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  min-height: 100dvh;
+}
+.sidebar { border-right: 1px solid #263041; }
+.main { min-width: 0; padding: 1.5rem; }
+@media (max-width: 860px) {
+  .shell { grid-template-columns: 1fr; }
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(86vw, 320px);
+    transform: translateX(-100%);
+    transition: transform .2s ease;
+    z-index: 20;
+  }
+  .sidebar.open { transform: translateX(0); }
+}
+```
+`minmax(0, 1fr)` prevents long content from blowing out the grid. `100dvh` handles mobile browser chrome.
+
+### Instruction
+How do you choose accessible color contrast for dark mode?
+
+### Response
+Target WCAG AA: at least 4.5:1 for normal text and 3:1 for large text and UI boundaries. Start with a near-black background, not pure black, and a soft off-white text color. Test muted text separately because it is the usual failure. Do not use color alone to show state: add an icon, label, or shape. Check focus rings against both the component and the page background.
+
+### Instruction
+Write a reusable button style with primary, secondary, and danger variants.
+
+### Response
+```css
+.btn {
+  --bg: #1a2130;
+  --fg: #eaf2ff;
+  --bd: #2c384d;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  min-height: 42px;
+  padding: 0 .9rem;
+  border: 1px solid var(--bd);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+.btn:hover { filter: brightness(1.12); }
+.btn:focus-visible { outline: 2px solid #38e8ff; outline-offset: 2px; }
+.btn.primary { --bg: #38e8ff; --fg: #061018; --bd: #38e8ff; }
+.btn.danger { --bg: #2a1218; --fg: #ff8d9d; --bd: #5b2230; }
+.btn[disabled] { opacity: .45; cursor: not-allowed; }
+```
+Use CSS variables so variants only change tokens. Always keep a visible `:focus-visible` ring.
+
+### Instruction
+Explain the difference between responsive and adaptive design.
+
+### Response
+Responsive design uses fluid grids, flexible images, and media queries so one layout adapts continuously to the viewport. Adaptive design snaps to a few fixed layouts at breakpoints. Responsive is usually smoother and less work to maintain; adaptive can be faster to design for known devices. In practice, use responsive layout with a few intentional breakpoints for navigation and dense tables.
+
+### Instruction
+Write a form field with a label, help text, and error message.
+
+### Response
+```html
+<div class="field">
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" autocomplete="email"
+         aria-describedby="email-help email-error" aria-invalid="true">
+  <p id="email-help" class="help">We only use this for receipts.</p>
+  <p id="email-error" class="error">Enter a valid email address.</p>
+</div>
+```
+```css
+.field { display: grid; gap: .35rem; }
+.field label { font-weight: 650; }
+.field input { min-height: 44px; padding: 0 .75rem; border-radius: 10px; }
+.help { color: #8f9bb0; font-size: .85rem; }
+.error { color: #ff8d9d; font-size: .85rem; }
+```
+Connect help and error text with `aria-describedby`. Set `aria-invalid` only when there is an error. Do not use placeholder text as the label.
+
+### Instruction
+How should a loading state look for a slow action?
+
+### Response
+Show immediate feedback on the control that started the action: disable it, keep its width stable, and replace the label with a small spinner plus "Working...". For longer than a second, add a progress region with a polite live message. Do not block the whole page. If the action can be canceled, keep a cancel button visible. When it finishes, restore focus and announce the result.
+
+### Instruction
+Write a CSS animation for a subtle skeleton loader.
+
+### Response
+```css
+.skeleton {
+  background: linear-gradient(90deg, #151b27 25%, #1e2736 37%, #151b27 63%);
+  background-size: 400% 100%;
+  animation: shimmer 1.4s ease infinite;
+  border-radius: 8px;
+}
+@keyframes shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: 0 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; }
+}
+```
+Respect reduced motion. Keep the animation low contrast so it does not pull attention from content.
+
+### Instruction
+What makes a landing page hero effective?
+
+### Response
+A strong hero answers three questions in one screen: what is it, who is it for, and what do I do next. Use a specific headline, one sentence of support, and one primary action. Keep the visual tied to the product, not generic stock art. Put proof nearby: a short metric, logo row, or quote. Make the next section visible below the fold so the page feels like it continues.
+
+### Instruction
+Write a responsive table pattern for small screens.
+
+### Response
+```html
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Model</th><th>Params</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td data-label="Model">Pocket</td><td data-label="Params">500M</td><td data-label="Status">Ready</td></tr>
+    </tbody>
+  </table>
+</div>
+```
+```css
+.table-wrap { overflow-x: auto; }
+@media (max-width: 640px) {
+  thead { display: none; }
+  tr { display: grid; gap: .35rem; padding: .75rem 0; border-bottom: 1px solid #263041; }
+  td { display: flex; justify-content: space-between; gap: 1rem; }
+  td::before { content: attr(data-label); color: #8f9bb0; }
+}
+```
+Horizontal scroll is acceptable for data tables. The stacked pattern works for small, label-friendly tables.
+
+### Instruction
+Explain how to use focus management in a single-page app.
+
+### Response
+When a view changes, move focus to the new view's heading or main region, not the body. Use `tabindex="-1"` on the container and call `.focus()`. Keep the tab order logical. Trap focus only inside modal dialogs. Return focus to the element that opened a dialog when it closes. Announce route changes with a polite live region. Never remove outlines without a replacement.
+
+### Instruction
+Design a settings page for a model training app.
+
+### Response
+Group settings by task, not by implementation: Model size, Data, Training, Hardware. Put the most consequential choice first with a plain-language explanation. Show the cost of each choice next to it: disk, RAM, and estimated time. Use a sticky summary panel for the final "Start" action. Keep advanced numeric controls collapsed. Warn before destructive changes, and make the default path obvious.
+
+### Instruction
+Write a toast notification component.
+
+### Response
+```html
+<div class="toast" role="status" aria-live="polite">Model saved</div>
+```
+```css
+.toast {
+  position: fixed;
+  inset: auto 1rem 1rem auto;
+  max-width: min(92vw, 380px);
+  padding: .8rem 1rem;
+  border-radius: 12px;
+  background: #121826;
+  border: 1px solid #2c384d;
+  color: #eaf2ff;
+  box-shadow: 0 18px 50px rgba(0,0,0,.35);
+}
+```
+Use `role="status"` for non-critical messages. Do not steal focus. Keep messages short. For errors, use `role="alert"` and keep the message visible long enough to read.

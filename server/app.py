@@ -32,7 +32,7 @@ import datasets as ds  # noqa: E402
 import sizing  # noqa: E402
 import tokenizer as tokmod  # noqa: E402
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CORE = ROOT / "bin" / "arkforge-core"
 WEB = ROOT / "web"
 DEFAULT_HOME = Path(os.environ.get("ARKFORGE_HOME", str(Path.home() / ".arkforge")))
@@ -88,6 +88,7 @@ def configure(home: Path) -> None:
     SCOPE_CACHE = HOME / "scope_cache"
     MODELS.mkdir(parents=True, exist_ok=True)
     SCOPE_CACHE.mkdir(parents=True, exist_ok=True)
+    ds.configure(HOME)
 
 
 def atomic_json(path: Path, obj: dict) -> None:
@@ -227,6 +228,9 @@ class Run:
         meta["steps_s"] = ev.get("steps_s")
         meta["disk_mb_s"] = ev.get("disk_mb_s")
         meta["retention"] = ev.get("retention")
+        scout_now = ds.scout_status()
+        if scout_now.get("active"):
+            meta["scout"] = scout_now
         ram = float(ev.get("ram_mb") or 0)
         meta["last_ram_mb"] = ram
         meta["peak_ram_mb"] = max(float(meta.get("peak_ram_mb") or 0), ram)
@@ -263,6 +267,10 @@ class Run:
                 except Exception:
                     ev["cpu_pct"] = 0.0
                 self.last_event = ev
+                if ev.get("event") == "step":
+                    scout_now = ds.scout_status()
+                    if scout_now.get("active"):
+                        ev["scout"] = scout_now
 
                 if ev.get("event") == "step":
                     self._on_step(ev)
@@ -460,8 +468,10 @@ class Manager:
 
     def _write_dataset(self, mdir: Path, meta: dict, text: str) -> int:
         tok = load_tokenizer_for(meta)
+        text = ds.clip_text(text)
         (mdir / "data.txt").write_text(text, encoding="utf-8")
-        ntok = tokmod.write_tokens(tok, text, str(mdir / "tokens.bin"))
+        ntok = tokmod.write_tokens(tok, text, str(mdir / "tokens.bin"),
+                                   max_bytes=ds.MAX_BUFFER_BYTES)
         if ntok < 8:
             raise ValueError("dataset is too small (need at least 8 tokens)")
         return ntok
@@ -484,7 +494,7 @@ class Manager:
                 shape = sizing.estimate_shape(target_raw)
                 target = int(shape["target_params"])
                 if not scopes and not custom_text.strip():
-                    scopes = ["general"]
+                    scopes = ["general_knowledge"]
                 text, data_info = ds.build_corpus(scopes, custom_text, online, SCOPE_CACHE)
                 if not text.strip():
                     text = starter_text()
@@ -509,8 +519,10 @@ class Manager:
                 vocab_target = int(payload.get("vocab") or preset["vocab"])
                 tok = self._get_tokenizer(text, vocab_target)
                 quant = "fp32" if preset_id == "tiny" else "ternary"
-                scopes = scopes or ["general"]
-                data_info = {"scopes": scopes, "chars": len(text), "sources": {}, "online": online}
+                scopes = scopes or ["general_knowledge"]
+                data_info = {"scopes": scopes, "chars": len(text), "sources": {},
+                             "online": online, "buffer": ds.RollingBuffer(SCOPE_CACHE / "rolling_buffer.txt").stats(),
+                             "examples": len(scopes), "scout": ds.scout_status()}
                 train_defaults = {
                     "ctx": preset["ctx"], "batch": preset["batch"], "lr": preset["lr"],
                     "stage_steps": preset["stage_steps"], "curriculum": preset["curriculum"],
@@ -520,9 +532,11 @@ class Manager:
             mdir = MODELS / model_id
             mdir.mkdir(parents=True, exist_ok=False)
             try:
+                text = ds.clip_text(text)
                 (mdir / "data.txt").write_text(text, encoding="utf-8")
                 tokmod.save_tokenizer(tok, str(mdir / "tokenizer.json"))
-                ntok = tokmod.write_tokens(tok, text, str(mdir / "tokens.bin"))
+                ntok = tokmod.write_tokens(tok, text, str(mdir / "tokens.bin"),
+                                           max_bytes=ds.MAX_BUFFER_BYTES)
                 if ntok < 8:
                     raise ValueError("dataset is too small (need at least 8 tokens)")
 
@@ -620,6 +634,10 @@ class Manager:
                     "scope_tokens": {s: 0 for s in scopes},
                     "scope_sources": data_info.get("sources", {}),
                     "online": online,
+                    "scout": data_info.get("scout") or ds.scout_status(),
+                    "dataset_buffer_bytes": int((data_info.get("buffer") or {}).get("bytes") or 0),
+                    "dataset_buffer_cap": int((data_info.get("buffer") or {}).get("cap_bytes") or ds.MAX_BUFFER_BYTES),
+                    "dataset_examples": int(data_info.get("examples") or 0),
                 }
                 atomic_json(mdir / "meta.json", meta)
                 BUS.publish({"event": "model_created", "model": meta})
@@ -812,6 +830,8 @@ class Manager:
         if run and run.proc.poll() is None:
             raise ValueError("pause or stop training before changing scopes")
         scopes = ds.normalize_scopes(payload.get("scopes") or [])
+        if not scopes and not (payload.get("text") or payload.get("custom_text")):
+            scopes = ["general_knowledge"]
         custom_text = payload.get("text") or payload.get("custom_text") or ""
         online = bool(payload.get("online"))
         text, info = ds.build_corpus(scopes, custom_text, online, SCOPE_CACHE)
@@ -832,6 +852,10 @@ class Manager:
         meta["dataset_tokens"] = ntok
         meta["data_chars"] = len(text)
         meta["online"] = online
+        meta["scout"] = info.get("scout") or ds.scout_status()
+        meta["dataset_buffer_bytes"] = int((info.get("buffer") or {}).get("bytes") or 0)
+        meta["dataset_buffer_cap"] = int((info.get("buffer") or {}).get("cap_bytes") or ds.MAX_BUFFER_BYTES)
+        meta["dataset_examples"] = int(info.get("examples") or 0)
         atomic_json(MODELS / model_id / "meta.json", meta)
         BUS.publish({"event": "model_updated", "model": meta})
         return meta
@@ -1056,7 +1080,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/presets":
                 self.send_json({"presets": list(PRESETS.values())})
             elif path == "/api/scopes":
-                self.send_json({"scopes": ds.scope_list()})
+                catalog = ds.scope_catalog()
+                catalog["scout"] = ds.scout_status()
+                self.send_json(catalog)
+            elif path == "/api/scout":
+                self.send_json({"scout": ds.scout_status()})
             elif path == "/api/estimate":
                 q = urllib.parse.parse_qs(u.query)
                 target = q.get("target", q.get("params", q.get("target_params", ["500000000"])))[0]
@@ -1115,6 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                             "target_params": meta.get("target_params", 0),
                             "target_label": meta.get("target_label"),
                             "ram_mb": meta.get("last_ram_mb", 0),
+                            "scout": meta.get("scout") or ds.scout_status(),
                         })
                         return
                 self.error_json(404, "not found")
@@ -1145,7 +1174,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"retry: 2000\n\n")
             self._sse_event({"event": "snapshot", "models": MANAGER.list_models(),
                              "presets": list(PRESETS.values()),
-                             "scopes": ds.scope_list()})
+                             "scopes": ds.scope_list(),
+                             "categories": ds.CATEGORIES,
+                             "scout": ds.scout_status()})
             self.wfile.flush()
             while True:
                 try:
@@ -1173,6 +1204,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(meta)
             elif path == "/api/estimate":
                 self.send_json(sizing.estimate_shape(payload.get("target_params") or payload.get("params") or 500_000_000))
+            elif path == "/api/scopes/custom":
+                spec = ds.add_custom_scope(
+                    payload.get("label") or payload.get("name") or payload.get("query") or "",
+                    payload.get("description") or "",
+                    payload.get("seed_text") or payload.get("text") or "",
+                    payload.get("keywords"),
+                )
+                if payload.get("online"):
+                    ds.start_scout([spec["id"]], True, SCOPE_CACHE)
+                else:
+                    ds._set_scout(message=f"Data Scout: queued for '{spec['label']}'")
+                BUS.publish({"event": "scopes_updated", "scopes": ds.scope_list(),
+                             "categories": ds.CATEGORIES, "scout": ds.scout_status()})
+                self.send_json({"scope": spec, "scout": ds.scout_status(),
+                                "catalog": ds.scope_catalog()})
+            elif path == "/api/scout/run":
+                self.send_json({"scout": ds.start_scout(
+                    payload.get("scopes") or [],
+                    bool(payload.get("online", True)), SCOPE_CACHE)})
             elif path == "/api/train/start":
                 model_id = payload.get("id") or payload.get("model_id")
                 if not model_id:

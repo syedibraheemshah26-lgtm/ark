@@ -1,0 +1,333 @@
+### Instruction
+Create a minimal Three.js scene with a rotating cube and responsive resizing.
+
+### Response
+```html
+<div id="stage"></div>
+<script type="module">
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.161/build/three.module.js";
+
+const stage = document.querySelector("#stage");
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x07090f);
+
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+camera.position.set(2.5, 2.0, 4.0);
+camera.lookAt(0, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+stage.appendChild(renderer.domElement);
+
+const cube = new THREE.Mesh(
+  new THREE.BoxGeometry(1.4, 1.4, 1.4),
+  new THREE.MeshStandardMaterial({ color: 0x38e8ff, roughness: 0.25, metalness: 0.4 })
+);
+scene.add(cube);
+scene.add(new THREE.HemisphereLight(0xbfe9ff, 0x10131a, 1.2));
+const key = new THREE.DirectionalLight(0xffffff, 2.0);
+key.position.set(3, 5, 2);
+scene.add(key);
+
+function resize() {
+  const w = stage.clientWidth;
+  const h = stage.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(stage);
+resize();
+
+renderer.setAnimationLoop((t) => {
+  cube.rotation.x = t * 0.0004;
+  cube.rotation.y = t * 0.0007;
+  renderer.render(scene, camera);
+});
+</script>
+```
+Use `setAnimationLoop` for WebXR compatibility. Cap pixel ratio at 2 for phone GPUs. Resize from the container, not the window.
+
+### Instruction
+Write a GLSL fragment shader for a smooth two-color gradient.
+
+### Response
+```glsl
+precision mediump float;
+uniform vec2 u_resolution;
+uniform vec3 u_a;
+uniform vec3 u_b;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_resolution.xy;
+  float t = smoothstep(0.0, 1.0, uv.y);
+  vec3 color = mix(u_a, u_b, t);
+  gl_FragColor = vec4(color, 1.0);
+}
+```
+`gl_FragCoord` is in pixels. Divide by resolution to get normalized coordinates. `smoothstep` gives a soft transition; use `mix` for linear interpolation.
+
+### Instruction
+Explain the difference between a vertex shader and a fragment shader.
+
+### Response
+A vertex shader runs once per vertex. It transforms positions into clip space, computes normals, and passes varyings to the next stage. A fragment shader runs once per covered pixel (fragment). It computes color, depth, and other outputs. Vertex shaders are good for geometry and per-vertex data; fragment shaders are good for lighting, textures, and per-pixel effects.
+
+### Instruction
+Create a CSS 3D card flip on hover and keyboard focus.
+
+### Response
+```html
+<button class="flip" aria-label="Show back of card">
+  <span class="flip-inner">
+    <span class="face front">Front</span>
+    <span class="face back">Back</span>
+  </span>
+</button>
+```
+```css
+.flip {
+  background: none;
+  border: 0;
+  padding: 0;
+  width: 220px;
+  height: 300px;
+  perspective: 900px;
+}
+.flip-inner {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform .6s cubic-bezier(.2,.8,.2,1);
+}
+.flip:hover .flip-inner,
+.flip:focus-visible .flip-inner { transform: rotateY(180deg); }
+.face {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 18px;
+  backface-visibility: hidden;
+}
+.back { transform: rotateY(180deg); }
+@media (prefers-reduced-motion: reduce) {
+  .flip-inner { transition: none; }
+}
+```
+The button gives keyboard focus for free. `backface-visibility: hidden` prevents mirrored text.
+
+### Instruction
+How do you keep a Three.js scene performant on a phone?
+
+### Response
+Cap `devicePixelRatio` at 1.5 or 2, reduce shadow map size, and avoid post-processing on low-end devices. Merge static meshes, reuse materials and geometries, and keep draw calls low. Use `MeshStandardMaterial` sparingly; `MeshLambertMaterial` or `MeshBasicMaterial` is cheaper. Limit lights. Pause rendering when the tab is hidden or the canvas is offscreen. Test with the phone's GPU, not only desktop emulation.
+
+### Instruction
+Write a function that converts screen coordinates to a ray in Three.js.
+
+### Response
+```javascript
+import * as THREE from "three";
+
+function screenToRay(event, canvas, camera) {
+  const rect = canvas.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((event.clientX - rect.left) / rect.width) * 2 - 1,
+    -((event.clientY - rect.top) / rect.height) * 2 + 1
+  );
+  const raycaster = new THREE.Raycaster();
+  raycaster.setFromCamera(ndc, camera);
+  return raycaster;
+}
+```
+Normalized device coordinates range from -1 to 1. The Y axis is flipped because screen Y grows downward and NDC Y grows upward.
+
+### Instruction
+Explain how to do a simple orbit camera without OrbitControls.
+
+### Response
+Track pointer drag deltas and update spherical angles:
+```javascript
+let theta = 0, phi = Math.PI / 3, radius = 5;
+canvas.addEventListener("pointerdown", (e) => canvas.setPointerCapture(e.pointerId));
+canvas.addEventListener("pointermove", (e) => {
+  if (e.buttons !== 1) return;
+  theta -= e.movementX * 0.005;
+  phi = Math.max(0.15, Math.min(Math.PI - 0.15, phi - e.movementY * 0.005));
+  camera.position.set(
+    radius * Math.sin(phi) * Math.cos(theta),
+    radius * Math.cos(phi),
+    radius * Math.sin(phi) * Math.sin(theta)
+  );
+  camera.lookAt(0, 0, 0);
+});
+```
+Clamp `phi` to avoid flipping over the poles. Use pointer capture so dragging continues outside the canvas.
+
+### Instruction
+Write a WebGL vertex and fragment shader pair for a colored triangle.
+
+### Response
+```glsl
+// vertex
+attribute vec2 a_pos;
+attribute vec3 a_color;
+varying vec3 v_color;
+void main() {
+  v_color = a_color;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+```
+```glsl
+// fragment
+precision mediump float;
+varying vec3 v_color;
+void main() {
+  gl_FragColor = vec4(v_color, 1.0);
+}
+```
+Attributes are per-vertex inputs. Varyings interpolate across the triangle. The fragment shader receives the interpolated color.
+
+### Instruction
+How do you create a glowing object with Three.js post-processing?
+
+### Response
+Use `EffectComposer` with `RenderPass` and `UnrealBloomPass`. Render the scene to the composer, then add bloom with a threshold so only bright areas glow. Keep the bloom strength modest on phones and lower the resolution. Alternatively, fake the glow with a sprite or a transparent shell mesh to avoid the extra render target cost.
+
+### Instruction
+Explain how to animate a camera along a path in Three.js.
+
+### Response
+Create a `THREE.CatmullRomCurve3` from control points, then sample it each frame:
+```javascript
+const curve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(0, 2, 6),
+  new THREE.Vector3(4, 3, 2),
+  new THREE.Vector3(0, 1, -4),
+]);
+let t = 0;
+renderer.setAnimationLoop(() => {
+  t = (t + 0.0015) % 1;
+  camera.position.copy(curve.getPointAt(t));
+  camera.lookAt(0, 0, 0);
+  renderer.render(scene, camera);
+});
+```
+`getPointAt` uses arc-length parameterization, so speed is more even than `getPoint`. Use a clock delta for frame-rate-independent motion.
+
+### Instruction
+Write a CSS 3D cube using six faces.
+
+### Response
+```html
+<div class="scene">
+  <div class="cube">
+    <div class="side front">1</div>
+    <div class="side back">2</div>
+    <div class="side right">3</div>
+    <div class="side left">4</div>
+    <div class="side top">5</div>
+    <div class="side bottom">6</div>
+  </div>
+</div>
+```
+```css
+.scene { perspective: 900px; display: grid; place-items: center; min-height: 60vh; }
+.cube {
+  position: relative;
+  width: 160px; height: 160px;
+  transform-style: preserve-3d;
+  animation: spin 12s linear infinite;
+}
+.side {
+  position: absolute; inset: 0;
+  display: grid; place-items: center;
+  border: 1px solid #38e8ff;
+  background: rgba(56, 232, 255, .08);
+  font-size: 2rem;
+}
+.front  { transform: translateZ(80px); }
+.back   { transform: rotateY(180deg) translateZ(80px); }
+.right  { transform: rotateY(90deg) translateZ(80px); }
+.left   { transform: rotateY(-90deg) translateZ(80px); }
+.top    { transform: rotateX(90deg) translateZ(80px); }
+.bottom { transform: rotateX(-90deg) translateZ(80px); }
+@keyframes spin { to { transform: rotateX(360deg) rotateY(360deg); } }
+```
+The translation distance is half the cube width. Keep `transform-style: preserve-3d` on the cube, not the scene.
+
+### Instruction
+What is the difference between WebGL and WebGPU?
+
+### Response
+WebGL is based on OpenGL ES and is widely supported. WebGPU exposes modern GPU APIs with compute shaders, explicit pipelines, and lower overhead. WebGPU is newer and not available everywhere. For compatibility, use WebGL or a library that can target both. For heavy compute or many draw calls, WebGPU is the better long-term choice.
+
+### Instruction
+Write a simple ray-sphere intersection test in JavaScript.
+
+### Response
+```javascript
+function raySphere(origin, dir, center, radius) {
+  const ox = origin.x - center.x;
+  const oy = origin.y - center.y;
+  const oz = origin.z - center.z;
+  const b = ox * dir.x + oy * dir.y + oz * dir.z;
+  const c = ox * ox + oy * oy + oz * oz - radius * radius;
+  const disc = b * b - c;
+  if (disc < 0) return null;
+  const t = -b - Math.sqrt(disc);
+  return t >= 0 ? t : null;
+}
+```
+This assumes `dir` is normalized. `t` is the distance along the ray to the first hit.
+
+### Instruction
+Explain how to use instancing in Three.js.
+
+### Response
+`THREE.InstancedMesh` draws many copies of one geometry with one draw call. Set a matrix per instance:
+```javascript
+const mesh = new THREE.InstancedMesh(geometry, material, count);
+const m = new THREE.Matrix4();
+for (let i = 0; i < count; i++) {
+  m.makeTranslation(Math.random() * 10, 0, Math.random() * 10);
+  mesh.setMatrixAt(i, m);
+}
+mesh.instanceMatrix.needsUpdate = true;
+scene.add(mesh);
+```
+Use instancing for repeated objects such as trees, particles, or tiles. Per-instance color is available through `setColorAt`.
+
+### Instruction
+Write a shader that applies a wave distortion to a plane over time.
+
+### Response
+```glsl
+uniform float u_time;
+varying vec2 v_uv;
+void main() {
+  v_uv = uv;
+  vec3 p = position;
+  p.z += sin(p.x * 4.0 + u_time) * 0.12;
+  p.z += cos(p.y * 3.0 - u_time * 0.7) * 0.08;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+}
+```
+Update `u_time` each frame. Keep the amplitude small so the plane does not self-intersect. Use `v_uv` in the fragment shader for color or texture lookup.
+
+### Instruction
+How do you handle device pixel ratio in a canvas app?
+
+### Response
+Set the canvas backing store to CSS size times a capped ratio:
+```javascript
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+canvas.width = Math.round(cssWidth * dpr);
+canvas.height = Math.round(cssHeight * dpr);
+canvas.style.width = cssWidth + "px";
+canvas.style.height = cssHeight + "px";
+```
+Then scale drawing commands by `dpr` or set the projection accordingly. Cap at 2 for performance. Recompute on resize and when the window moves between displays.

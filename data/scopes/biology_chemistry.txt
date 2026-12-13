@@ -1,0 +1,42 @@
+# Biology & Chemistry
+
+## Scope
+Cells, molecules, reactions, genetics, and lab reasoning.
+
+This seed pack gives a small offline model enough examples to learn the
+vocabulary, structure, and habits of Biology & Chemistry. It is intentionally compact:
+short explanations, concrete examples, and practice prompts.
+
+## Core ideas
+- Start with the goal: what should a reader or program be able to do after
+  learning biology chemistry?
+- Name the important concepts, then connect each one to a small example.
+- Check the result against an edge case instead of trusting the first answer.
+- Explain the reasoning in plain language and keep the final step explicit.
+
+## Worked example
+Ask a simple question about biology chemistry. State the assumptions, choose one method,
+and carry it through one step at a time. Write down the intermediate result.
+If two answers disagree, compare the assumptions before changing the method.
+Finish with a short verification: a counterexample, a unit test, or a second
+calculation.
+
+## Practice
+1. Define biology chemistry in one sentence.
+2. Work through a small example and label every step.
+3. Find one common mistake and describe how to detect it.
+4. Turn the example into a checklist another person can follow.
+5. Explain the same idea to a beginner using an everyday analogy.
+
+## Notes
+Prefer precise, testable statements. Cite a source when one is available. Keep
+examples small enough to verify by hand, and separate facts from guesses.
+
+## Scientific note
+Observation: a repeatable pattern is more useful than a single anecdote.
+Hypothesis: write a prediction that could fail.
+Test: change one variable and record the measurement.
+Conclusion: report effect size, uncertainty, and the next experiment.
+
+For biology chemistry, distinguish correlation from causation and include units. A good
+explanation says what would change the conclusion.

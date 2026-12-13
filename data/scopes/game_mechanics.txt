@@ -1,0 +1,49 @@
+# Game Mechanics & Physics
+
+## Scope
+Game loops, collision, balance, and interactive systems.
+
+This seed pack gives a small offline model enough examples to learn the
+vocabulary, structure, and habits of Game Mechanics & Physics. It is intentionally compact:
+short explanations, concrete examples, and practice prompts.
+
+## Core ideas
+- Start with the goal: what should a reader or program be able to do after
+  learning game mechanics physics?
+- Name the important concepts, then connect each one to a small example.
+- Check the result against an edge case instead of trusting the first answer.
+- Explain the reasoning in plain language and keep the final step explicit.
+
+## Worked example
+Ask a simple question about game mechanics physics. State the assumptions, choose one method,
+and carry it through one step at a time. Write down the intermediate result.
+If two answers disagree, compare the assumptions before changing the method.
+Finish with a short verification: a counterexample, a unit test, or a second
+calculation.
+
+## Practice
+1. Define game mechanics physics in one sentence.
+2. Work through a small example and label every step.
+3. Find one common mistake and describe how to detect it.
+4. Turn the example into a checklist another person can follow.
+5. Explain the same idea to a beginner using an everyday analogy.
+
+## Notes
+Prefer precise, testable statements. Cite a source when one is available. Keep
+examples small enough to verify by hand, and separate facts from guesses.
+
+## Design sketch
+```html
+<section class="card" aria-labelledby="demo-title">
+  <h2 id="demo-title">Game Mechanics & Physics</h2>
+  <p>Clear hierarchy, generous spacing, and one primary action.</p>
+  <button type="button">Try it</button>
+</section>
+```
+```css
+.card { display: grid; gap: 12px; padding: 20px; border-radius: 16px; }
+.card button:focus-visible { outline: 3px solid #38e8ff; outline-offset: 3px; }
+```
+
+Design for the smallest screen first, keep contrast readable, and test the
+keyboard path before adding motion. Motion should explain a change, not hide it.

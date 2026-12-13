@@ -96,7 +96,16 @@
               <div><span class="kicker">SKILLS</span><h3>Training scopes</h3></div>
               <span class="hint" id="scopeHint">Select what it learns</span>
             </div>
+            <div class="scope-tools">
+              <input id="scopeSearch" type="search" placeholder="Search 38+ scopes…" autocomplete="off">
+              <button class="btn ghost small" id="scopeNewBtn" type="button">+ Create custom scope</button>
+            </div>
+            <div class="scope-categories" id="scopeCategories"></div>
+            <div class="active-scopes" id="activeScopes"></div>
             <div class="scope-grid" id="scopeGrid"></div>
+            <div class="custom-scope-add" id="scopeAddWrap" hidden>
+              <button class="link" id="scopeAddBtn" type="button"></button>
+            </div>
             <div class="scope-actions">
               <button class="btn ghost small" id="applyScopesBtn" type="button" hidden>Apply scope changes</button>
               <label class="online-check"><input type="checkbox" id="trainOnline"> Auto-fetch fresh examples</label>
@@ -154,6 +163,7 @@
           </div>
 
           <div class="status-strip" id="statusStrip">Target: — &nbsp;•&nbsp; Learning: — &nbsp;•&nbsp; Depth: — &nbsp;•&nbsp; RAM: —</div>
+          <div class="scout-feed" id="scoutFeed"><span class="scout-dot"></span><span id="scoutText">Data Scout: idle</span><b id="scoutBuffer"></b></div>
           <div class="scope-progress" id="scopeProgress"></div>
         </article>
       </div>
@@ -323,7 +333,16 @@
     </div>
 
     <div class="card-head compact"><div><span class="kicker">SKILLS</span><h3>What should it learn?</h3></div></div>
+    <div class="scope-tools modal-tools">
+      <input id="newScopeSearch" type="search" placeholder="Search scopes or type a new domain…" autocomplete="off">
+      <button class="btn ghost small" id="newScopeNewBtn" type="button">+ Create custom scope</button>
+    </div>
+    <div class="scope-categories" id="newScopeCategories"></div>
+    <div class="active-scopes" id="newActiveScopes"></div>
     <div class="scope-grid" id="newScopeGrid"></div>
+    <div class="custom-scope-add" id="newScopeAddWrap" hidden>
+      <button class="link" id="newScopeAddBtn" type="button"></button>
+    </div>
 
     <label class="online-check modal-online"><input type="checkbox" id="onlineToggle"> Auto-fetch fresh web/HF examples (when online)</label>
 

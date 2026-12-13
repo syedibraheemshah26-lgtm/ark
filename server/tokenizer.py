@@ -236,8 +236,18 @@ def save_tokenizer(tok, path: str) -> None:
         json.dump(tok.to_dict(), f, separators=(",", ":"))
 
 
-def write_tokens(tok, text: str, path: str) -> int:
+def write_tokens(tok, text: str, path: str, max_bytes: int | None = None) -> int:
+    """Write little-endian int32 tokens, optionally keeping the newest tail.
+
+    The rolling dataset buffer is capped at 20 MB, so a token file never grows
+    beyond 5,000,000 tokens. Keeping the newest tail means fresh scout examples
+    replace chunks that have already been trained on.
+    """
     ids = tok.encode(text)
+    if max_bytes is not None:
+        max_ids = max(1, int(max_bytes) // 4)
+        if len(ids) > max_ids:
+            ids = ids[-max_ids:]
     with open(path, "wb") as f:
         if ids:
             f.write(struct.pack("<%di" % len(ids), *ids))
