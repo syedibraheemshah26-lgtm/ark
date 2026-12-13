@@ -31,13 +31,39 @@ In the dashboard:
 ### Android / Termux
 
 ```bash
-pkg install git
-git clone <your-repo-url> ark && cd ark
+pkg update -y && pkg install -y git
+git clone https://github.com/syedibraheemshah26-lgtm/ark.git
+cd ark
 bash install.sh
-arkforge --host 0.0.0.0
+arkforge
 ```
 
-Then open the printed LAN URL on the same Wi-Fi. `termux-open-url` is used automatically when available.
+Then open the printed LAN URL on the same Wi-Fi. `termux-open-url` is used automatically when available. To keep it running after closing the Termux session:
+
+```bash
+nohup arkforge --headless --host 0.0.0.0 --port 8420 > arkforge.log 2>&1 &
+termux-open-url http://127.0.0.1:8420
+```
+
+### Windows (PowerShell + WSL)
+
+`install.sh` is a Bash script, so use WSL (recommended) or Git Bash/MSYS2. From PowerShell:
+
+```powershell
+wsl --install -d Ubuntu
+wsl
+```
+
+Inside the Ubuntu shell:
+
+```bash
+git clone https://github.com/syedibraheemshah26-lgtm/ark.git
+cd ark
+bash install.sh
+arkforge --headless
+```
+
+Open `http://127.0.0.1:8420` in the Windows browser. Use `--headless` if WSL cannot launch a Windows browser automatically. To expose the dashboard to a phone on the same Wi-Fi, run `arkforge --headless --host 0.0.0.0 --port 8420` and open `http://<windows-lan-ip>:8420`.
 
 ### Useful flags
 
@@ -47,6 +73,7 @@ arkforge --headless           # server only, no browser
 arkforge --host 0.0.0.0       # expose to your phone on the LAN
 arkforge --home ~/ark-data    # where models live (default ~/.arkforge)
 arkforge --version
+arkforge --help
 ```
 
 ---
