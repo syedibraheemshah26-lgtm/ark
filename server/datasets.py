@@ -46,6 +46,8 @@ LEGACY_ALIASES = {
     "general": "general_knowledge",
 }
 
+OMNI_ALIASES = {"omni", "frontier", "frontier_omni", "all_domains", "all_scopes"}
+
 
 def _scope(sid: str, label: str, category: str, icon: str, blurb: str,
            keywords: list[str], *, file: str | None = None,
@@ -467,6 +469,40 @@ def scope_catalog() -> dict:
     }
 
 
+def omni_scope_ids() -> list[str]:
+    """All visible built-in domains, balanced in catalog order."""
+    return [sid for sid, spec in BUILTIN_SCOPES.items() if not spec.get("hidden")]
+
+
+def _balanced_chunks(items: list[tuple[str, str]], limit: int) -> str:
+    """Round-robin paragraphs from every domain so no scope dominates."""
+    queues: list[list[str]] = []
+    labels: list[str] = []
+    for label, text in items:
+        parts = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+        queues.append(parts)
+        labels.append(label)
+    out: list[str] = []
+    used = 0
+    pos = 0
+    while used < limit:
+        progressed = False
+        for i, parts in enumerate(queues):
+            if pos >= len(parts):
+                continue
+            progressed = True
+            piece = parts[pos]
+            chunk = f"\n\n### SCOPE: {labels[i]}\n\n{piece}\n"
+            out.append(chunk)
+            used += len(chunk.encode("utf-8", errors="replace"))
+            if used >= limit:
+                break
+        if not progressed:
+            break
+        pos += 1
+    return "".join(out)
+
+
 def normalize_scopes(scopes) -> list[str]:
     if scopes is None:
         return []
@@ -478,7 +514,12 @@ def normalize_scopes(scopes) -> list[str]:
     by_label = {spec.get("label", "").lower(): sid for sid, spec in all_now.items()}
     out: list[str] = []
     for value in raw:
-        key = value.lower()
+        key = value.lower().replace("-", "_").replace(" ", "_")
+        if key in OMNI_ALIASES:
+            for sid in omni_scope_ids():
+                if sid in all_now and sid not in out:
+                    out.append(sid)
+            continue
         sid = LEGACY_ALIASES.get(key, key)
         if sid not in all_now:
             sid = by_label.get(key, "")
@@ -918,8 +959,10 @@ def _source_message(specs: list[dict], online: bool, sources: dict,
 
 
 def build_corpus(scopes, custom_text: str = "", online: bool = False,
-                 cache_dir: Path | None = None) -> tuple[str, dict]:
+                 cache_dir: Path | None = None, omni: bool = False) -> tuple[str, dict]:
     scopes = normalize_scopes(scopes)
+    if omni:
+        scopes = omni_scope_ids()
     if not scopes and not (custom_text and custom_text.strip()):
         scopes = ["general_knowledge"]
     specs = [all_scopes()[sid] for sid in scopes if sid in all_scopes()]
@@ -927,6 +970,7 @@ def build_corpus(scopes, custom_text: str = "", online: bool = False,
     if buffer:
         buffer.clear()
     parts: list[str] = []
+    omni_items: list[tuple[str, str]] = []
     sources: dict[str, dict] = {}
     all_source_counts: dict[str, int] = {}
     examples = 0
@@ -972,17 +1016,27 @@ def build_corpus(scopes, custom_text: str = "", online: bool = False,
             "errors": web_meta.get("errors", []),
         }
         if text:
-            chunk = f"\n\n### SCOPE: {spec['label']}\n\n{text}\n"
-            if buffer:
-                buffer.append(chunk)
+            if omni:
+                omni_items.append((spec["label"], text))
             else:
-                parts.append(chunk)
+                chunk = f"\n\n### SCOPE: {spec['label']}\n\n{text}\n"
+                if buffer:
+                    buffer.append(chunk)
+                else:
+                    parts.append(chunk)
         _set_scout(active=True, online=bool(online), fallback=fallback,
                    scopes=scopes, labels=[s["label"] for s in specs],
                    examples=examples, queued=examples, sources=all_source_counts,
                    buffer_bytes=buffer.stats()["bytes"] if buffer else 0,
                    message=_source_message(specs, bool(online), all_source_counts,
                                            examples, fallback))
+
+    if omni and omni_items:
+        balanced = _balanced_chunks(omni_items, MAX_BUFFER_BYTES)
+        if buffer:
+            buffer.append(balanced)
+        else:
+            parts.append(balanced)
 
     if custom_text and custom_text.strip():
         custom = custom_text.strip()
@@ -1012,7 +1066,7 @@ def build_corpus(scopes, custom_text: str = "", online: bool = False,
                                        examples, fallback))
     return text, {
         "scopes": scopes, "chars": len(text), "sources": sources,
-        "online": bool(online), "buffer": buf_stats,
+        "online": bool(online), "omni": bool(omni), "buffer": buf_stats,
         "buffer_cap": MAX_BUFFER_BYTES, "examples": examples,
         "scout": scout_status(),
     }

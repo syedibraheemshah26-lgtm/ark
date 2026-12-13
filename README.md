@@ -23,9 +23,9 @@ The installer detects Linux, macOS, WSL/MSYS2, or Android Termux, installs missi
 
 In the dashboard:
 
-1. Click **+ New Model**. Pick a target size with the chips or slider (1 M → 1 T virtual, or type any size).
+1. Click **+ New Model**. Pick a target size with the chips or slider (1 M → 1 T virtual, or type any size), choose a save folder/drive, and optionally drag the **Disk space budget** slider.
 2. Select **training scopes**: Reasoning & Logic, Coding & Algorithms, UI/UX & Web Design, 3D Web & Shaders, Agentic Tool-Use, and General Knowledge. Each scope has a bundled offline corpus; optional **Auto-fetch fresh examples** pulls public Hugging Face rows when the network is available.
-3. Choose a **pace** — Continuous until you pause, Quick Warmup (500 steps), Skill Pass (5,000), Deep Run (25,000), or Target loss — then press **Create & Start Training**.
+3. Choose a **pace** — Continuous until you pause, Quick Warmup (500 steps), Skill Pass (5,000), Deep Run (25,000), or Target loss — then press **Create & Start Training**. Use **Frontier Omni-Scope** to train every bundled domain at once.
 4. Watch the shared progress bar, ETA, per-scope step counts, loss/perplexity, throughput, RAM, disk streaming, KV retention, and unfolded depth update live in **Advanced Telemetry**.
 5. Open **Chat & X-Ray** to chat with any model, even while it trains. The sidebar keeps every model one click away; the **Live Ark X-Ray** colors each prompt token as kept in the exact KV cache (`r_t = 1`) or folded into the recurrent state (`r_t = 0`).
 
@@ -77,22 +77,37 @@ arkforge --version
 arkforge --help
 ```
 
+The C core also exposes the elastic repack command directly:
+
+```bash
+bin/arkforge-core repack --model ~/.arkforge/models/<id>/model.arkmodel --layers 4 --loops 2
+bin/arkforge-core repack --model ~/.arkforge/models/<id>/model.arkmodel --shrink --factor 0.55
+```
+
 ---
 
 ## Target sizing
 
-You choose the **virtual parameter target**; ArkForge solves for the physical shape, fold depth, quantization, and tokenizer.
+You choose the **virtual parameter target**; ArkForge solves for the physical shape, fold depth, quantization, tokenizer, disk budget, and RAM envelope. The **Disk space budget** slider then lets you trade depth for disk space without recreating the model.
 
-| Target | Example shape | Virtual params | Disk | Estimated engine RAM |
+| Target | Default shape | Virtual params | Physical disk | Engine RAM |
 |---|---|---:|---:|---:|
-| **Instant Demo · 1 M** | d96 · 2 layers · 3× folded · FP32 · char tokenizer | ~936 K | ~1.3 MB | ~31 MB |
-| **500 M** | d1536 · 6 layers · 3× folded · ternary | ~511 M | ~35 MB | ~57 MB |
-| **2 B** | d1280 · 3 layers · 32× folded · ternary | ~2.01 B | ~13 MB | ~50 MB |
-| **10 B** | d1792 · 4 layers · 64× folded · ternary | ~10.01 B | ~32 MB | ~60 MB |
-| **100 B** | d768 · 37 layers · 400× folded · ternary | ~99.9 B | ~51 MB | ~62 MB |
-| **1 T** | d1792 · 5 layers · 4096× folded · ternary | ~989 B | ~49 MB | ~61 MB |
+| **Instant Demo · 1 M** | d96 · 5 layers · 2× folded · FP32 · char tokenizer | ~1.03 M | ~2 MB | ~31 MB |
+| **Pocket Phone · 500 M** | d1792 · 18 layers · 1× · ternary | ~501 M | ~98 MB | ~57 MB |
+| **Potato Laptop · 2 B** | d1792 · 54 layers · 1× · ternary | ~2.01 B | ~392 MB | ~57 MB |
+| **Hyper-Folded · 10 B** | d4096 · 53 layers · 1× · ternary | ~10.03 B | ~1.9 GB | ~95 MB |
+| **Century · 100 B** | d4096 · 418 layers · 1× · ternary | ~100 B | ~19 GB | ~95 MB |
+| **Trillion · 1 T** | d6144 · 1875 layers · 1× · ternary | ~1.00 T | ~191 GB | ~112 MB |
+| **1 T compact probe** | d1280 · 10 layers · 4096× folded · ternary | ~1.0 T | ~48 MB | ~47 MB |
 
-“Virtual” params = physical params × loop count. Only physical weights live on disk. The dashboard preview shows the exact disk size, RAM estimate, shape, and the maximum size the physical weights can expand to (up to 4096 fold-loops).
+“Virtual” params = physical params × loop count. The dashboard shows the exact disk size, RAM estimate, shape, fidelity label, and maximum expansion capacity. Drag the disk slider left to fold adjacent physical blocks; ArkForge repacks the `.arkmodel` on disk and keeps RAM flat.
+
+### Disk budget, custom folders, and elastic repack
+
+- **Disk space budget** in the New Model dialog previews the exact repacked size and fidelity. A lower budget folds more physical layers into loop passes; a higher budget restores full fidelity.
+- **Save folder / drive location** lets you place models on an external drive, an SD card, or a Termux shared-storage path. Use **Browse** or a quick-folder chip. The chosen path is recorded in the local registry, so models remain discoverable after restart.
+- **Apply disk size** on an existing model calls the C repack command while training is paused. It preserves every physical weight, rewrites the header and tensor table, and can shrink or expand the file without loading the full model into RAM.
+- **Frontier Omni-Scope** selects every built-in domain at once (38 scopes), builds a balanced training corpus across reasoning, coding, design, agents, writing, science, and more, and still works offline.
 
 ### Breakthrough: O(1) virtual scaling
 
@@ -104,7 +119,7 @@ The engine stores one compact physical brain and reuses it with a **mixture of l
 - **Tile-subspace MeZO** trains only the 2 MB tile under the cursor, with an O(1) evaluation pass capped at 2–64 tokens. No backward graph, no optimizer file, no full-model activation cache.
 - **Live controls:** set compute threads and active loop hops in the New Model dialog; thread changes are picked up between steps via `threads.cfg`.
 
-The result: a ~50 MB file can expose ~1 T virtual parameters while the engine stays around 60 MB of RAM.
+The result: a ~48 MB compact file can expose ~1 T virtual parameters while the engine stays under ~50 MB of RAM. At full fidelity, the same 1 T brain is a ~191 GB `.arkmodel` file streamed through the same 2 MB tile buffer.
 
 ### Training scopes
 

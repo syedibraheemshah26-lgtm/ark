@@ -148,6 +148,8 @@ size_t ark_tensor_rows(const ark_tensor_entry_t *t);
 size_t ark_tensor_cols(const ark_tensor_entry_t *t);
 
 int  ark_model_create(const char *path, ark_header_t *hdr, int verbose);
+int  ark_model_repack_layers(const char *path, uint32_t new_layers,
+                             uint32_t new_loops, int verbose);
 int  ark_preset_config(const char *name, ark_header_t *hdr);
 
 void ark_madvise_drop(void *p, size_t n);

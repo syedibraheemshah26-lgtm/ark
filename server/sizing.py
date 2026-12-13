@@ -8,14 +8,18 @@ hop budget (<=32), not on the virtual loop count.
 
 from __future__ import annotations
 
+import math
 import re
 
 CAPACITY_LOOPS = 4096
 MAX_TARGET = 1_000_000_000_000
 MAX_ACTIVE_HOPS = 32
 DEFAULT_HOPS = 16
+ARK_STATE_HOPS = 32
+MAX_LAYERS = 4096
 
-D_CANDIDATES = (96, 128, 192, 256, 384, 512, 640, 768, 1024, 1280, 1536, 1792, 2048)
+D_CANDIDATES = (96, 128, 192, 256, 384, 512, 640, 768, 1024, 1280, 1536, 1792, 2048,
+                3072, 4096, 6144, 8192)
 
 
 def parse_params(value, default: int = 500_000_000) -> int:
@@ -45,6 +49,51 @@ def fmt_params(n: int) -> str:
     return str(n)
 
 
+def parse_bytes(value, default: int | None = None) -> int | None:
+    """Parse a disk budget such as 125GB, 2.5 GiB, 900 MB or raw bytes."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, (int, float)):
+        return max(1, int(value))
+    s = str(value).strip().lower().replace(",", "").replace("_", "")
+    m = re.match(r"^([0-9]*\.?[0-9]+)\s*([kmgt]?)(i?b)?$", s)
+    if not m:
+        return default
+    n = float(m.group(1))
+    unit = m.group(2)
+    mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3,
+            "t": 1024 ** 4}[unit]
+    return max(1, int(n * mult))
+
+
+def fmt_bytes(n: int | float) -> str:
+    n = float(n or 0)
+    for unit, div in (("TB", 1024 ** 4), ("GB", 1024 ** 3),
+                      ("MB", 1024 ** 2), ("KB", 1024)):
+        if n >= div:
+            return f"{n / div:.2f} {unit}"
+    return f"{int(n)} B"
+
+
+def _fold_fidelity(loops: int) -> tuple[float, str]:
+    loops = max(1, int(loops or 1))
+    frac = math.log2(loops) / math.log2(CAPACITY_LOOPS) if loops > 1 else 0.0
+    pct = max(35.0, min(100.0, 100.0 - 65.0 * frac))
+    if pct >= 96:
+        label = "Full Fidelity · 0% capacity degradation"
+    elif pct >= 78:
+        label = "Balanced · light folding"
+    elif pct >= 55:
+        label = "Moderate Compression · some folding trade-off"
+    else:
+        label = "Ultra-Compact · high compression trade-off"
+    return round(pct, 1), label
+
+
+def optimal_disk_bytes(target: int, quant: str) -> int:
+    return _disk_bytes(int(target), quant)
+
+
 def _physical(d: int, ff: int, layers: int, vocab: int, heads: int,
               kv_heads: int, lora: int = 4, capacity: int = CAPACITY_LOOPS) -> int:
     dh = d // heads
@@ -71,8 +120,12 @@ def _physical(d: int, ff: int, layers: int, vocab: int, heads: int,
     return base + per * layers
 
 
-def _ram_mb(d: int, layers: int, quant: str, vocab: int) -> float:
-    base = 24.0 + d * 0.018 + min(layers, 32) * 0.7 + vocab * 0.0006
+def _ram_mb(d: int, layers: int, quant: str, vocab: int,
+            heads: int = 16, kv_heads: int = 4) -> float:
+    # Live state is shared across folded physical layers (O(1) in layer count).
+    dh = max(1, d // max(1, heads))
+    state_mb = min(96.0, ARK_STATE_HOPS * max(1, kv_heads) * dh * dh * 4.0 / (1024 ** 2))
+    base = 24.0 + d * 0.012 + min(layers, 12) * 0.35 + vocab * 0.0006 + state_mb
     if quant == "fp32":
         base += 4.0
     return round(base, 1)
@@ -86,110 +139,109 @@ def _disk_bytes(phys: int, quant: str) -> int:
     return int(phys * 0.205)
 
 
-def _desired_loops(target: int) -> int:
-    if target < 20_000_000:
+def _optimal_loops(target: int, quant: str, budget: int | None) -> int:
+    optimal = max(1, optimal_disk_bytes(target, quant))
+    if not budget or budget >= optimal:
         return 1
-    if target < 100_000_000:
-        return 2
-    if target < 1_000_000_000:
-        return 3
-    if target < 2_000_000_000:
-        return 4
-    if target < 10_000_000_000:
-        return 32
-    if target < 50_000_000_000:
-        return 64
-    if target < 200_000_000_000:
-        return 400
-    if target < 1_000_000_000_000:
-        return 1024
-    return 4096
+    loops = int(math.ceil(optimal / max(1, budget)))
+    return max(1, min(CAPACITY_LOOPS, loops))
+
+
+def _solve_physical(physical_target: int, vocab: int, quant: str,
+                    loops: int) -> tuple[int, int, int, int, int, int, float] | None:
+    target = max(500_000, int(physical_target))
+    best = None
+    for d in D_CANDIDATES:
+        heads = 8 if d <= 384 else (16 if d <= 4096 else 32)
+        kv_heads = 2 if d <= 1024 or d >= 4096 else 4
+        if d % heads != 0:
+            continue
+        for ff_mult in (2, 3, 4):
+            ff = d * ff_mult
+            for layers in range(2, MAX_LAYERS + 1):
+                phys = _physical(d, ff, layers, vocab, heads, kv_heads)
+                err = abs(phys - target) / target
+                if err > 0.18:
+                    continue
+                ram = _ram_mb(d, layers, quant, vocab, heads, kv_heads)
+                if ram > 138.0:
+                    continue
+                score = err * 100.0 + layers * 0.015 + max(0, d - 4096) / 256.0
+                if best is None or score < best[0]:
+                    best = (score, d, ff, layers, heads, kv_heads, phys, ram)
+                if phys > target * 1.6:
+                    break
+    if best is None:
+        return None
+    _, d, ff, layers, heads, kv_heads, phys, ram = best
+    return d, ff, layers, heads, kv_heads, phys, ram
 
 
 def estimate_shape(target_params, quant: str | None = None,
-                   vocab: int | None = None) -> dict:
+                   vocab: int | None = None, disk_budget=None) -> dict:
     target = min(MAX_TARGET, max(500_000, parse_params(target_params)))
+    budget = parse_bytes(disk_budget)
     tiny = target <= 2_000_000
+    min_loops = 2 if target <= 10_000_000 else 1
     if tiny:
-        d, ff, layers = 96, 256, 2
-        heads, kv_heads = 6, 2
-        vocab = 256
         quant = "fp32"
-        phys = _physical(d, ff, layers, vocab, heads, kv_heads, 4, CAPACITY_LOOPS)
-        loops = max(1, min(16, round(target / max(1, phys))))
-        return _result(target, d, ff, layers, loops, heads, kv_heads, vocab,
-                       quant, phys, "Instant Demo")
+        vocab = 256
+        loops = min_loops
+        physical_target = max(500_000, int(round(target / loops)))
+    else:
+        vocab = int(vocab or 2048)
+        quant = quant if quant in ("ternary", "int4") else "ternary"
+        loops = max(min_loops, _optimal_loops(target, quant, budget))
+        physical_target = max(500_000, int(round(target / loops)))
 
-    vocab = int(vocab or 2048)
-    quant = quant if quant in ("ternary", "int4") else "ternary"
-    desired = _desired_loops(target)
-    hyper = target >= 10_000_000_000
-    best = None
-    for d in D_CANDIDATES:
-        heads = 8 if d <= 384 else 16
-        kv_heads = 2 if d <= 1024 else 4
-        if d % heads != 0:
-            continue
-        for ff_mult in (3, 4):
-            ff = d * ff_mult
-            for layers in range(2, 49):
-                phys = _physical(d, ff, layers, vocab, heads, kv_heads)
-                loops = max(1, min(CAPACITY_LOOPS, round(target / max(1, phys))))
-                virtual = phys * loops
-                err = abs(virtual - target) / target
-                if err > (0.28 if hyper else 0.22):
-                    continue
-                ram = _ram_mb(d, layers, quant, vocab)
-                if ram > 130.0:
-                    continue
-                score = (
-                    err * 100.0
-                    + abs(loops - desired) * 4.0
-                    + layers * 0.2
-                    + max(0, d - 2048) / 128.0
-                )
-                if hyper:
-                    if phys < 120_000_000:
-                        score += 80.0 + (120_000_000 - phys) / 2_000_000.0
-                    elif phys > 250_000_000:
-                        score += 80.0 + (phys - 250_000_000) / 2_000_000.0
-                    if loops < 32:
-                        score += 40.0
-                if best is None or score < best[0]:
-                    best = (score, d, ff, layers, loops, heads, kv_heads, phys, ram)
-    if best is None:
-        # Conservative 10B-class hyper-folded fallback.
-        d, ff, layers, loops = 768, 2304, 24, 64
-        heads, kv_heads = 16, 2
+    solved = _solve_physical(physical_target, vocab, quant, loops)
+    if solved is None:
+        # Conservative compact fallback, still O(1) in RAM.
+        d, ff, layers, loops = 1792, 7168, 5, max(loops, 1)
+        heads, kv_heads = 16, 4
         phys = _physical(d, ff, layers, vocab, heads, kv_heads)
-        return _result(target, d, ff, layers, loops, heads, kv_heads, vocab,
-                       quant, phys, "Hyper-Folded")
-    _, d, ff, layers, loops, heads, kv_heads, phys, ram = best
-    label = fmt_params(phys * loops)
-    return _result(target, d, ff, layers, loops, heads, kv_heads, vocab, quant,
-                   phys, label)
-
-
-def _result(target, d, ff, layers, loops, heads, kv_heads, vocab, quant,
-            phys, label) -> dict:
-    virtual = phys * loops
-    ram = _ram_mb(d, layers, quant, vocab)
+    else:
+        d, ff, layers, heads, kv_heads, phys, _ram = solved
+    actual_loops = max(1, min(CAPACITY_LOOPS, int(round(target / max(1, phys)))))
+    if actual_loops == 0:
+        actual_loops = 1
+    virtual = phys * actual_loops
+    if abs(virtual - target) / target > 0.20 and loops > 1:
+        actual_loops = max(1, min(CAPACITY_LOOPS, int(math.ceil(target / max(1, phys)))))
+        virtual = phys * actual_loops
+    ram = _ram_mb(d, layers, quant, vocab, heads, kv_heads)
     disk = _disk_bytes(phys, quant)
+    optimal = disk
+    min_disk = _disk_bytes(max(1, int(target / CAPACITY_LOOPS)), quant)
+    fidelity, fidelity_label = _fold_fidelity(actual_loops)
+    if tiny and virtual >= int(target * 0.95):
+        fidelity, fidelity_label = 100.0, "Full Fidelity · 0% capacity degradation"
     max_target = phys * CAPACITY_LOOPS
     return {
         "target_params": int(target),
         "target_label": fmt_params(target),
-        "label": label,
+        "label": fmt_params(virtual),
         "virtual_params": int(virtual),
         "virtual_label": fmt_params(virtual),
         "physical_params": int(phys),
         "physical_label": fmt_params(phys),
         "disk_bytes": int(disk),
+        "disk_label": fmt_bytes(disk),
+        "optimal_disk_bytes": int(optimal),
+        "optimal_disk_label": fmt_bytes(optimal),
+        "min_disk_bytes": int(min_disk),
+        "min_disk_label": fmt_bytes(min_disk),
+        "disk_budget_bytes": int(budget if budget is not None else optimal),
+        "disk_budget_label": fmt_bytes(budget if budget is not None else optimal),
+        "fidelity_pct": float(fidelity),
+        "fidelity_label": fidelity_label,
+        "fold_pressure": int(actual_loops),
+        "capacity_pct": round(100.0 * phys / max(1, target), 1),
         "ram_mb": float(ram),
         "d_model": int(d),
         "ff": int(ff),
         "layers": int(layers),
-        "loops": int(loops),
+        "loops": int(actual_loops),
         "heads": int(heads),
         "kv_heads": int(kv_heads),
         "vocab": int(vocab),
@@ -201,11 +253,11 @@ def _result(target, d, ff, layers, loops, heads, kv_heads, vocab, quant,
         "start_ctx": 64,
         "tile_mezo": True,
         "mezo_k": 4,
-        "tile_refresh": 25,
+        "tile_refresh": 1,
         "hot_sparsity": 0.10,
         "default_hops": DEFAULT_HOPS,
         "max_active_hops": MAX_ACTIVE_HOPS,
-        "hyper_folded": bool(target >= 2_000_000_000),
+        "hyper_folded": bool(actual_loops >= 2),
     }
 
 

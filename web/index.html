@@ -100,6 +100,10 @@
               <input id="scopeSearch" type="search" placeholder="Search 38+ scopes…" autocomplete="off">
               <button class="btn ghost small" id="scopeNewBtn" type="button">+ Create custom scope</button>
             </div>
+            <div class="scope-bulk">
+              <button class="btn omni-btn small" id="omniBtn" type="button">✦ Frontier Omni-Scope · All 38 Domains</button>
+              <button class="btn ghost small" id="clearScopesBtn" type="button">Clear All</button>
+            </div>
             <div class="scope-categories" id="scopeCategories"></div>
             <div class="active-scopes" id="activeScopes"></div>
             <div class="scope-grid" id="scopeGrid"></div>
@@ -123,6 +127,20 @@
             </details>
           </article>
         </div>
+
+        <article class="card disk-card" id="diskCard">
+          <div class="card-head">
+            <div><span class="kicker">ELASTIC DISK</span><h3>Disk space &amp; capacity</h3></div>
+            <span class="hint" id="diskHint">Pause training to repack</span>
+          </div>
+          <div class="disk-budget-head">
+            <div><b id="diskBudgetLabel">Optimal · full fidelity</b><span class="hint" id="diskSizeLabel">—</span></div>
+            <button class="btn ghost small" id="applyDiskBtn" type="button">Apply disk size</button>
+          </div>
+          <input type="range" id="diskSlider" min="0" max="1000" value="1000" step="1">
+          <div class="fidelity-row"><div class="fidelity-track"><i id="diskFidelityBar"></i></div><span id="diskFidelityLabel">100% Full Capacity</span></div>
+          <p class="tiny-note" id="diskNote">Shrinking folds adjacent physical blocks; expanding unrolls them again. Weights stay safe and RAM stays under 150 MB.</p>
+        </article>
 
         <article class="card train-card">
           <div class="card-head">
@@ -311,6 +329,14 @@
     <p class="modal-lede">Pick a target size. ArkForge chooses the layers, width, and fold depth that fit your RAM.</p>
 
     <label class="field">Model name<input id="modelName" maxlength="60" placeholder="My folded model"></label>
+    <label class="field">Save folder / drive location
+      <div class="folder-row">
+        <input id="newFolder" spellcheck="false" placeholder="~/.arkforge/models">
+        <button class="btn ghost small" id="browseFolderBtn" type="button">Browse</button>
+      </div>
+      <span class="hint" id="folderInfo">Loading free space…</span>
+      <div class="quick-folders" id="quickFolders"></div>
+    </label>
 
     <div class="size-chips" id="sizeChips">
       <button class="chip active" data-params="1000000" type="button">Instant Demo <b>1M</b></button>
@@ -327,12 +353,22 @@
       <input id="sizeInput" value="1M" spellcheck="false">
     </div>
 
+    <div class="disk-budget-card">
+      <div class="disk-budget-head">
+        <div><span class="kicker">DISK SPACE BUDGET</span><b id="newDiskBudget">Optimal · full fidelity</b></div>
+        <span class="hint">Drag left to save drive space</span>
+      </div>
+      <input type="range" id="newDiskSlider" min="0" max="1000" value="1000" step="1">
+      <div class="fidelity-row"><div class="fidelity-track"><i id="newFidelityBar"></i></div><span id="newFidelityLabel">100% Full Capacity</span></div>
+    </div>
+
     <div class="preview-card" id="previewCard">
       <div class="preview-main"><span>Target brain size</span><b id="previewTarget">1M</b><small>virtual parameters</small></div>
       <div class="preview-facts">
         <div><span>Actual storage</span><b id="previewDisk">—</b></div>
         <div><span>Live RAM needed</span><b id="previewRam">—</b></div>
         <div><span>Shape</span><b id="previewShape">—</b></div>
+        <div><span>Fidelity</span><b id="previewFidelity">—</b></div>
         <div><span>Can expand to</span><b id="previewMax">—</b></div>
       </div>
     </div>
@@ -341,6 +377,10 @@
     <div class="scope-tools modal-tools">
       <input id="newScopeSearch" type="search" placeholder="Search scopes or type a new domain…" autocomplete="off">
       <button class="btn ghost small" id="newScopeNewBtn" type="button">+ Create custom scope</button>
+    </div>
+    <div class="scope-bulk">
+      <button class="btn omni-btn small" id="newOmniBtn" type="button">✦ Frontier Omni-Scope · All 38 Domains</button>
+      <button class="btn ghost small" id="newClearScopesBtn" type="button">Clear All</button>
     </div>
     <div class="scope-categories" id="newScopeCategories"></div>
     <div class="active-scopes" id="newActiveScopes"></div>

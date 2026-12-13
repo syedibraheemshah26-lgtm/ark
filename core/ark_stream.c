@@ -695,3 +695,156 @@ int ark_tile_finish(ark_model_t *m, const ark_tile_ref_t *r, float lr,
     }
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Elastic repack: fold/unfold physical layers without RAM blow-up     */
+/* ------------------------------------------------------------------ */
+
+static uint32_t repack_source_layer(uint32_t l, uint32_t old_layers,
+                                    uint32_t new_layers)
+{
+    if (new_layers < old_layers)
+        return (uint32_t)((uint64_t)l * old_layers / new_layers);
+    return l % old_layers;
+}
+
+static void repack_source_name(char *dst, size_t cap, const char *new_name,
+                               uint32_t old_layers, uint32_t new_layers)
+{
+    unsigned layer = 0;
+    char suffix[128];
+    if (sscanf(new_name, "b%u.%127s", &layer, suffix) == 2) {
+        uint32_t src = repack_source_layer(layer, old_layers, new_layers);
+        snprintf(dst, cap, "b%u.%s", src, suffix);
+    } else {
+        snprintf(dst, cap, "%.*s", ARK_NAME_LEN - 1, new_name);
+    }
+}
+
+int ark_model_repack_layers(const char *path, uint32_t new_layers,
+                            uint32_t new_loops, int verbose)
+{
+    if (!path || new_layers == 0 || new_loops == 0) return -1;
+
+    ark_model_t old;
+    if (ark_model_open(&old, path, 0) != 0) return -2;
+    uint32_t old_layers = old.hdr.n_phys_layers;
+    if (old_layers == 0) { ark_model_close(&old); return -3; }
+
+    ark_header_t nh = old.hdr;
+    nh.n_phys_layers = new_layers;
+    nh.n_loops_max = new_loops;
+    nh.cur_loops = 1;
+    if (nh.reserved[0] < new_loops) nh.reserved[0] = new_loops;
+    if (nh.reserved[0] < 4096u) nh.reserved[0] = 4096u;
+
+    ark_tensor_entry_t ne[ARK_MAX_TENSORS];
+    int nn = build_tensor_spec(&nh, ne);
+    if (nn < 0) { ark_model_close(&old); return -4; }
+    nh.n_tensors = (uint32_t)nn;
+
+    size_t off = sizeof(ark_header_t) + (size_t)nn * sizeof(ark_tensor_entry_t);
+    off = ARK_ALIGN64(off);
+    for (int i = 0; i < nn; ++i) {
+        size_t stride = ark_row_stride((int)ne[i].quant, ne[i].row_len);
+        ne[i].data_off = off;
+        ne[i].packed_bytes = (uint64_t)stride * ne[i].dims[0];
+        off += (size_t)ne[i].packed_bytes;
+        off = ARK_ALIGN64(off);
+    }
+    for (int i = 0; i < nn; ++i) {
+        if (ne[i].quant == ARK_Q_FP32) {
+            ne[i].scale_off = 0;
+            ne[i].scale_count = 0;
+        } else {
+            ne[i].scale_off = off;
+            ne[i].scale_count = ne[i].dims[0];
+            off += (size_t)ne[i].scale_count * sizeof(float);
+            off = ARK_ALIGN64(off);
+        }
+    }
+
+    size_t plen = strlen(path);
+    char *tmp = (char *)malloc(plen + 8);
+    if (!tmp) { ark_model_close(&old); return -5; }
+    snprintf(tmp, plen + 8, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { free(tmp); ark_model_close(&old); return -6; }
+    int rc = 0;
+    if (fwrite(&nh, sizeof(nh), 1, f) != 1 ||
+        fwrite(ne, sizeof(ark_tensor_entry_t), (size_t)nn, f) != (size_t)nn) {
+        rc = -7;
+        goto done;
+    }
+    {
+        size_t pos = sizeof(ark_header_t) + (size_t)nn * sizeof(ark_tensor_entry_t);
+        for (int i = 0; i < nn; ++i) {
+            ark_tensor_entry_t *t = &ne[i];
+            if ((size_t)t->data_off < pos) { rc = -7; goto done; }
+            if ((size_t)t->data_off > pos) {
+                if (write_zeros(f, (size_t)t->data_off - pos) < 0) { rc = -7; goto done; }
+            }
+            char srcname[256];
+            repack_source_name(srcname, sizeof(srcname), t->name,
+                               old_layers, new_layers);
+            ark_tensor_entry_t *ot = ark_tensor_find(&old, srcname);
+            if (ot && ot->data_off + ot->packed_bytes <= old.map_size) {
+                size_t ncopy = (size_t)(ot->packed_bytes < t->packed_bytes ?
+                                        ot->packed_bytes : t->packed_bytes);
+                if (ncopy && fwrite(old.map + ot->data_off, 1, ncopy, f) != ncopy) {
+                    rc = -7; goto done;
+                }
+                if (t->packed_bytes > ncopy &&
+                    write_zeros(f, (size_t)(t->packed_bytes - ncopy)) < 0) {
+                    rc = -7; goto done;
+                }
+            } else if (write_zeros(f, (size_t)t->packed_bytes) < 0) {
+                rc = -7; goto done;
+            }
+            pos = (size_t)t->data_off + (size_t)t->packed_bytes;
+        }
+        for (int i = 0; i < nn; ++i) {
+            ark_tensor_entry_t *t = &ne[i];
+            if (!t->scale_off) continue;
+            if ((size_t)t->scale_off < pos) { rc = -7; goto done; }
+            if ((size_t)t->scale_off > pos) {
+                if (write_zeros(f, (size_t)t->scale_off - pos) < 0) { rc = -7; goto done; }
+            }
+            char srcname[256];
+            repack_source_name(srcname, sizeof(srcname), t->name,
+                               old_layers, new_layers);
+            ark_tensor_entry_t *ot = ark_tensor_find(&old, srcname);
+            size_t nbytes = (size_t)t->scale_count * sizeof(float);
+            if (ot && ot->scale_off && ot->scale_count &&
+                ot->scale_off + nbytes <= old.map_size) {
+                size_t ncopy = (size_t)ot->scale_count * sizeof(float);
+                if (ncopy > nbytes) ncopy = nbytes;
+                if (ncopy && fwrite(old.map + ot->scale_off, 1, ncopy, f) != ncopy) {
+                    rc = -7; goto done;
+                }
+                if (nbytes > ncopy && write_zeros(f, nbytes - ncopy) < 0) {
+                    rc = -7; goto done;
+                }
+            } else if (write_zeros(f, nbytes) < 0) {
+                rc = -7; goto done;
+            }
+            pos = (size_t)t->scale_off + nbytes;
+        }
+    }
+    if (fflush(f) != 0) rc = -7;
+done:
+    if (fclose(f) != 0 && rc == 0) rc = -7;
+    ark_model_close(&old);
+    if (rc == 0) {
+#if defined(_WIN32)
+        remove(path);
+#endif
+        if (rename(tmp, path) != 0) rc = -8;
+    }
+    if (rc != 0) remove(tmp);
+    free(tmp);
+    if (rc == 0 && verbose)
+        printf("{\"event\":\"repack_progress\",\"layers\":%u,\"loops\":%u}\n",
+               new_layers, new_loops);
+    return rc;
+}

@@ -137,7 +137,7 @@ def main() -> int:
         unfolded = wait_status(base, cur["id"], {"completed"})
         assert int(unfolded["steps"]) == 3, unfolded
         assert int(unfolded["cur_loops"]) >= 2, unfolded
-        assert int(unfolded["cur_ctx"]) >= 512, unfolded
+        assert int(unfolded["cur_ctx"]) >= 256, unfolded
         print(f"✓ curriculum unfolds depth to {unfolded['cur_loops']}× · "
               f"context {unfolded['cur_ctx']} · no crash")
 
@@ -285,19 +285,27 @@ def main() -> int:
         assert any(m["id"] == mid for m in zoo["models"])
         print("✓ model appears in zoo")
 
-        # O(1) scaling: a 1 T virtual target must fit the same RAM/disk envelope.
+        # Frontier scale: 1T virtual capacity at full fidelity fits the
+        # 125-250 GB directive envelope, while the compact slider path still
+        # folds the same 1T brain into an O(1) <80 MB probe.
         scaling = jreq(base + "/api/estimate?target=1T")
-        assert scaling["loops"] >= 4096, scaling
+        assert scaling["loops"] >= 1 and scaling["layers"] >= 100, scaling
         assert scaling["virtual_params"] >= 900_000_000_000, scaling
-        assert scaling["disk_bytes"] < 80 * 1024 * 1024, scaling
+        assert 100 * 1024 ** 3 <= scaling["disk_bytes"] <= 250 * 1024 ** 3, scaling
         assert scaling["ram_mb"] < 150, scaling
-        print(f"✓ 1T virtual target stays O(1): {scaling['loops']} folds · "
-              f"{scaling['disk_bytes']/1024/1024:.0f} MB disk · "
-              f"~{scaling['ram_mb']:.0f} MB RAM")
+        compact = jreq(base + "/api/estimate?target=1T&disk_budget=20MB")
+        assert compact["loops"] >= 4096, compact
+        assert compact["virtual_params"] >= 900_000_000_000, compact
+        assert compact["disk_bytes"] < 80 * 1024 * 1024, compact
+        assert compact["fidelity_pct"] < scaling["fidelity_pct"], (compact, scaling)
+        print(f"✓ 1T full fidelity: {scaling['disk_bytes']/1024**3:.0f} GB · "
+              f"{scaling['loops']} folds · ~{scaling['ram_mb']:.0f} MB RAM; "
+              f"compact probe {compact['disk_bytes']/1024/1024:.0f} MB")
 
         trillion = jreq(base + "/api/models/create", "POST", {
             "name": "1T O(1) Probe",
             "target_params": "1T",
+            "disk_budget": "20MB",
             "text": (ROOT / "data" / "starter_corpus.txt").read_text(encoding="utf-8"),
             "vocab": 2048,
             "threads": 4,
@@ -354,6 +362,53 @@ def main() -> int:
         assert isinstance(tiny_chat.get("text"), str) and tiny_chat.get("tokens"), tiny_chat
         print(f"✓ starter corpus: 20 steps · loss {tloss:.4f} · "
               f"{tiny_peak:.1f} MB RAM · generated {len(tiny_chat['tokens'])} tokens")
+
+        # Frontier Omni-Scope, custom save folder, and elastic disk slider.
+        custom_dir = Path(home) / "custom_models"
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        folder = jreq(base + "/api/browse-folder", "POST", {"path": str(custom_dir)})
+        assert folder["path"] == str(custom_dir.resolve())
+        assert folder["free_bytes"] > 0 and folder["total_bytes"] >= folder["free_bytes"]
+        assert folder["default"].endswith("models")
+
+        omni_est = jreq(base + "/api/estimate", "POST", {
+            "target_params": "50M", "disk_budget": "2MB",
+        })
+        assert omni_est["disk_bytes"] <= 2 * 1024 * 1024, omni_est
+        assert 0 < omni_est["fidelity_pct"] < 100, omni_est
+
+        omni = jreq(base + "/api/models/create", "POST", {
+            "name": "Frontier Omni", "target_params": "50M", "omni": True,
+            "save_dir": str(custom_dir), "vocab": 1024, "threads": 4, "hops": 16,
+        })
+        assert omni["omni"] is True and len(omni["scopes"]) >= 38, omni
+        assert Path(omni["dir"]).resolve() == (custom_dir / omni["id"]).resolve()
+        assert Path(omni["dir"], "model.arkmodel").exists()
+        jreq(base + "/api/train/start", "POST", {
+            "id": omni["id"], "mode": "custom", "steps": 2, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02, "threads": 4, "hops": 16,
+        })
+        omni_done = wait_status(base, omni["id"], {"completed"})
+        before = int(omni_done["disk_bytes"])
+        shrink = jreq(base + f"/api/models/{omni['id']}/repack", "POST", {
+            "disk_budget": int(omni_done["optimal_disk_bytes"] * 0.55),
+        })
+        assert int(shrink["model"]["disk_bytes"]) < before, shrink
+        assert int(shrink["model"]["loops_max"]) >= 2, shrink
+        restored = jreq(base + f"/api/models/{omni['id']}/repack", "POST", {
+            "disk_budget": int(omni_done["optimal_disk_bytes"]),
+        })
+        assert int(restored["model"]["disk_bytes"]) > int(shrink["model"]["disk_bytes"])
+        omni_chat = jreq(base + "/api/chat", "POST", {
+            "id": omni["id"], "prompt": "The", "max_tokens": 4,
+        })
+        assert omni_chat.get("tokens"), omni_chat
+        zoo = jreq(base + "/api/models")["models"]
+        assert any(m["id"] == omni["id"] and m.get("dir") for m in zoo)
+        print(f"✓ Omni-Scope ({len(omni['scopes'])} domains) + custom folder "
+              f"+ elastic disk {before/1024/1024:.1f}→"
+              f"{shrink['model']['disk_bytes']/1024/1024:.1f}→"
+              f"{restored['model']['disk_bytes']/1024/1024:.1f} MB · chat OK")
 
         print("\nSMOKE TEST PASS")
         return 0

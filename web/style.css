@@ -827,3 +827,36 @@ a { color: inherit; }
 @media (max-width: 520px) {
   .compact-grid { grid-template-columns: 1fr; }
 }
+
+/* ------------------------------------------------- disk budget + folders */
+.folder-row { display: flex; gap: 7px; margin-top: 6px; }
+.folder-row input { flex: 1; min-width: 0; }
+.folder-row .btn { flex: 0 0 auto; }
+.quick-folders { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.quick-folder {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  min-height: 24px; padding: 0 8px; border: 1px solid #223049; border-radius: 999px;
+  background: #0a0f18; color: var(--muted); font-size: 10px;
+}
+.quick-folder:hover { border-color: #3a506e; color: var(--text); }
+.disk-budget-card {
+  margin-top: 12px; padding: 12px 14px; border: 1px solid #1d2a3d;
+  border-radius: 12px; background: #080d15;
+}
+.disk-budget-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.disk-budget-head b { display: block; margin-top: 2px; font-size: 13px; color: #eaf6ff; }
+.disk-budget-head .hint { text-align: right; }
+.fidelity-row { display: flex; align-items: center; gap: 9px; margin-top: 8px; }
+.fidelity-track { flex: 1; height: 6px; border-radius: 999px; background: #101b2b; overflow: hidden; }
+.fidelity-track i { display: block; height: 100%; width: 100%; border-radius: inherit; background: linear-gradient(90deg, #3ddc97, #38e8ff); transition: width .2s ease; }
+.fidelity-row span { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.scope-bulk { display: flex; flex-wrap: wrap; gap: 6px; padding: 9px 18px 0; }
+.modal .scope-bulk { padding-left: 0; padding-right: 0; }
+.omni-btn {
+  border-color: rgba(56,232,255,.38) !important;
+  background: linear-gradient(135deg, rgba(56,232,255,.12), rgba(120,90,255,.12)) !important;
+  color: #dffcff !important;
+}
+.omni-btn.active { box-shadow: 0 0 0 1px rgba(56,232,255,.45), 0 0 18px rgba(56,232,255,.15); }
+.disk-card { margin-top: 14px; }
+.disk-card input[type="range"] { width: 100%; margin-top: 4px; }

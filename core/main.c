@@ -228,6 +228,63 @@ int ark_cmd_expand(int argc, char **argv)
     return 0;
 }
 
+int ark_cmd_repack(int argc, char **argv)
+{
+    const char *path = opt(argc, argv, "--model", NULL);
+    if (!path) { fprintf(stderr, "repack: --model required\n"); return 2; }
+    int shrink = has_flag(argc, argv, "--shrink");
+    int expand = has_flag(argc, argv, "--expand");
+    int factor = atoi(opt(argc, argv, "--factor", "2"));
+    if (factor < 2) factor = 2;
+    ark_model_t m;
+    if (ark_model_open(&m, path, 0) != 0) {
+        printf("{\"event\":\"error\",\"message\":\"open failed\"}\n");
+        return 1;
+    }
+    uint32_t old_layers = m.hdr.n_phys_layers;
+    uint32_t old_loops = m.hdr.n_loops_max;
+    uint32_t cap = m.hdr.reserved[0] ? m.hdr.reserved[0] : old_loops;
+    ark_model_close(&m);
+    if (old_layers == 0) {
+        printf("{\"event\":\"error\",\"message\":\"bad layer count\"}\n");
+        return 1;
+    }
+
+    uint32_t new_layers = old_layers;
+    uint32_t new_loops = old_loops;
+    const char *layers_s = opt(argc, argv, "--layers", NULL);
+    const char *loops_s = opt(argc, argv, "--loops", NULL);
+    if (layers_s) new_layers = (uint32_t)strtoul(layers_s, NULL, 10);
+    else if (shrink) new_layers = old_layers / (uint32_t)factor;
+    else if (expand) new_layers = old_layers * (uint32_t)factor;
+    if (new_layers < 1) new_layers = 1;
+    if (loops_s) new_loops = (uint32_t)strtoul(loops_s, NULL, 10);
+    else if (shrink) new_loops = old_loops * (uint32_t)factor;
+    else if (expand) new_loops = old_loops / (uint32_t)factor;
+    if (new_loops < 1) new_loops = 1;
+    if (new_loops > cap) new_loops = cap;
+    if (new_layers == old_layers && new_loops == old_loops) {
+        printf("{\"event\":\"error\",\"message\":\"repack would not change the model\"}\n");
+        return 1;
+    }
+    if (ark_model_repack_layers(path, new_layers, new_loops, 1) != 0) {
+        printf("{\"event\":\"error\",\"message\":\"repack failed\"}\n");
+        return 1;
+    }
+    if (ark_model_open(&m, path, 0) != 0) {
+        printf("{\"event\":\"error\",\"message\":\"reopen failed\"}\n");
+        return 1;
+    }
+    uint64_t phys = physical_params(&m);
+    uint64_t virt = phys * (uint64_t)new_loops;
+    printf("{\"event\":\"repacked\",\"path\":\"%s\",\"layers\":%u,\"loops\":%u"
+           ",\"loops_capacity\":%u,\"physical_params\":%" PRIu64
+           ",\"virtual_params\":%" PRIu64 ",\"bytes\":%" PRIu64 "}\n",
+           path, new_layers, new_loops, cap, phys, virt, file_size(path));
+    ark_model_close(&m);
+    return 0;
+}
+
 static int32_t *load_tokens(const char *path, size_t *n_out)
 {
     FILE *f = fopen(path, "rb");
@@ -589,6 +646,7 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "create") == 0) return ark_cmd_create(argc, argv);
     if (strcmp(argv[1], "info") == 0) return ark_cmd_info(argc, argv);
     if (strcmp(argv[1], "expand") == 0) return ark_cmd_expand(argc, argv);
+    if (strcmp(argv[1], "repack") == 0) return ark_cmd_repack(argc, argv);
     if (strcmp(argv[1], "train") == 0) return ark_cmd_train(argc, argv);
     if (strcmp(argv[1], "generate") == 0) return ark_cmd_generate(argc, argv);
     usage();

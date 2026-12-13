@@ -40,6 +40,8 @@ DEFAULT_HOME = Path(os.environ.get("ARKFORGE_HOME", str(Path.home() / ".arkforge
 HOME = DEFAULT_HOME
 MODELS = HOME / "models"
 SCOPE_CACHE = HOME / "scope_cache"
+REGISTRY = HOME / "registry.json"
+_STATE = {"registry": None}
 STARTER = ROOT / "data" / "starter_corpus.txt"
 CPU_MAX = max(1, os.cpu_count() or 1)
 DEFAULT_THREADS = max(1, min(4, CPU_MAX // 2 or 1))
@@ -86,10 +88,12 @@ def log(msg: str) -> None:
 
 
 def configure(home: Path) -> None:
-    global HOME, MODELS, SCOPE_CACHE
+    global HOME, MODELS, SCOPE_CACHE, REGISTRY
     HOME = Path(home).expanduser().resolve()
     MODELS = HOME / "models"
     SCOPE_CACHE = HOME / "scope_cache"
+    REGISTRY = HOME / "registry.json"
+    _STATE["registry"] = None
     MODELS.mkdir(parents=True, exist_ok=True)
     SCOPE_CACHE.mkdir(parents=True, exist_ok=True)
     ds.configure(HOME)
@@ -108,6 +112,134 @@ def read_json(path: Path, default=None):
             return json.load(f)
     except Exception:
         return default
+
+
+def _registry() -> dict:
+    if _STATE.get("registry") is None:
+        raw = read_json(REGISTRY, {})
+        _STATE["registry"] = raw if isinstance(raw, dict) else {}
+    return _STATE["registry"]
+
+
+def _save_registry() -> None:
+    REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(REGISTRY, _registry())
+
+
+def register_model(model_id: str, directory: Path | str) -> None:
+    _registry()[model_id] = str(Path(directory).expanduser().resolve())
+    _save_registry()
+
+
+def unregister_model(model_id: str) -> None:
+    reg = _registry()
+    if reg.pop(model_id, None) is not None:
+        _save_registry()
+
+
+def model_dir(model_id: str | None = None, meta: dict | None = None) -> Path:
+    if meta:
+        d = meta.get("dir") or _registry().get(meta.get("id"))
+        if d:
+            return Path(d).expanduser().resolve()
+        model_id = meta.get("id") or model_id
+    if model_id:
+        d = _registry().get(model_id)
+        if d:
+            return Path(d).expanduser().resolve()
+        return (MODELS / model_id).resolve()
+    return MODELS.resolve()
+
+
+def model_dirs() -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for raw in list(_registry().values()):
+        p = Path(raw).expanduser().resolve()
+        if p.is_dir() and str(p) not in seen:
+            seen.add(str(p))
+            out.append(p)
+    if MODELS.exists():
+        for p in MODELS.iterdir():
+            rp = p.resolve()
+            if p.is_dir() and str(rp) not in seen:
+                seen.add(str(rp))
+                out.append(rp)
+    return out
+
+
+def resolve_save_dir(raw) -> Path:
+    p = Path(str(raw or MODELS)).expanduser()
+    try:
+        p = p.resolve()
+    except Exception:
+        p = Path(str(raw)).expanduser().absolute()
+    if p.exists() and not p.is_dir():
+        raise ValueError("save folder is a file")
+    p.mkdir(parents=True, exist_ok=True)
+    if not os.access(p, os.W_OK):
+        raise ValueError("save folder is not writable")
+    return p
+
+
+def folder_info(raw=None, pick: bool = False) -> dict:
+    if pick:
+        picked = native_folder_picker()
+        if picked:
+            raw = picked
+    p = resolve_save_dir(raw or MODELS)
+    free = total = 0
+    try:
+        usage = shutil.disk_usage(str(p))
+        free, total = usage.free, usage.total
+    except Exception:
+        pass
+    dirs = []
+    try:
+        for child in sorted(p.iterdir(), key=lambda x: x.name.lower()):
+            if child.is_dir() and not child.name.startswith("."):
+                dirs.append(str(child))
+            if len(dirs) >= 80:
+                break
+    except Exception:
+        pass
+    quick = []
+    for q in (str(Path.home()), str(MODELS), str(Path.cwd()), "/tmp", "/mnt", "/media"):
+        qp = Path(q).expanduser()
+        if qp.is_dir() and str(qp) not in quick:
+            quick.append(str(qp))
+    return {"path": str(p), "parent": str(p.parent), "dirs": dirs,
+            "quick": quick[:8], "free_bytes": int(free), "total_bytes": int(total),
+            "default": str(MODELS), "picker": bool(pick)}
+
+
+def native_folder_picker() -> str | None:
+    """Best-effort OS folder dialog; headless/Termux callers use the text field."""
+    try:
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            out = subprocess.run(
+                ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose ArkForge model folder")'],
+                capture_output=True, text=True, timeout=120,
+            )
+            val = (out.stdout or "").strip()
+            return val or None
+        if shutil.which("zenity") and os.environ.get("DISPLAY"):
+            out = subprocess.run(
+                ["zenity", "--file-selection", "--directory", "--title=Choose ArkForge model folder"],
+                capture_output=True, text=True, timeout=120,
+            )
+            val = (out.stdout or "").strip()
+            return val or None
+        if shutil.which("kdialog") and os.environ.get("DISPLAY"):
+            out = subprocess.run(
+                ["kdialog", "--getexistingdirectory", str(MODELS)],
+                capture_output=True, text=True, timeout=120,
+            )
+            val = (out.stdout or "").strip()
+            return val or None
+    except Exception:
+        return None
+    return None
 
 
 def starter_text() -> str:
@@ -143,7 +275,13 @@ def slugify(name: str) -> str:
 
 
 def new_model_id(name: str) -> str:
-    return f"{slugify(name)}-{int(time.time() * 1000) % 0xFFFFFF:06x}"
+    base = slugify(name)
+    for i in range(1000):
+        mid = f"{base}-{int(time.time() * 1000) % 0xFFFFFF:06x}"
+        if not model_dir(mid).exists() and mid not in _registry():
+            return mid
+        time.sleep(0.001)
+    return f"{base}-{int(time.time() * 1000)}"
 
 
 def parse_event_lines(raw: str) -> list[dict]:
@@ -160,7 +298,7 @@ def parse_event_lines(raw: str) -> list[dict]:
 
 
 def load_tokenizer_for(meta: dict):
-    path = MODELS / meta["id"] / meta.get("tokenizer_file", "tokenizer.json")
+    path = model_dir(meta=meta) / meta.get("tokenizer_file", "tokenizer.json")
     try:
         return tokmod.load_tokenizer(str(path))
     except Exception:
@@ -206,7 +344,7 @@ class Run:
         self.proc = proc
         self.meta = meta
         self.args = args
-        self.dir = MODELS / model_id
+        self.dir = model_dir(model_id, meta)
         self.status = "training"
         self.last_event: dict | None = None
         self._stop_requested = False
@@ -412,7 +550,7 @@ class Manager:
         self._mark_orphans()
 
     def _mark_orphans(self) -> None:
-        for d in MODELS.iterdir():
+        for d in model_dirs():
             if not d.is_dir():
                 continue
             for flag in ("pause.flag", "stop.flag"):
@@ -428,16 +566,18 @@ class Manager:
 
     def list_models(self) -> list[dict]:
         out = []
-        if not MODELS.exists():
-            return out
-        for d in MODELS.iterdir():
-            if not d.is_dir():
-                continue
+        seen = set()
+        for d in model_dirs():
             meta = read_json(d / "meta.json")
             if not meta:
                 continue
+            mid = meta.get("id")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            meta["dir"] = str(d)
             with self.lock:
-                run = self.runs.get(meta.get("id"))
+                run = self.runs.get(mid)
             if run and run.proc.poll() is None:
                 meta["status"] = run.status
                 if run.last_event:
@@ -452,10 +592,11 @@ class Manager:
     def get_model(self, model_id: str) -> dict | None:
         if not model_id:
             return None
-        d = MODELS / model_id
+        d = model_dir(model_id)
         meta = read_json(d / "meta.json")
         if not meta:
             return None
+        meta["dir"] = str(d)
         with self.lock:
             run = self.runs.get(model_id)
         if run and run.proc.poll() is None:
@@ -488,10 +629,15 @@ class Manager:
     def create_model(self, payload: dict) -> dict:
         preset_id = payload.get("preset") or "tiny"
         target_raw = payload.get("target_params")
-        scopes = ds.normalize_scopes(payload.get("scopes") or [])
+        omni = bool(payload.get("omni"))
+        scopes = ds.omni_scope_ids() if omni else ds.normalize_scopes(payload.get("scopes") or [])
         custom_text = payload.get("text") or payload.get("custom_text") or ""
         online = bool(payload.get("online"))
-        sized = target_raw is not None or preset_id not in PRESETS or preset_id in ("custom", "sized") or bool(scopes)
+        disk_budget = payload.get("disk_budget") or payload.get("budget_bytes")
+        save_dir = resolve_save_dir(payload.get("save_dir") or payload.get("folder") or payload.get("path"))
+        sized = (target_raw is not None or preset_id not in PRESETS
+                 or preset_id in ("custom", "sized") or bool(scopes)
+                 or disk_budget is not None)
 
         if len(custom_text) > 4_000_000:
             custom_text = custom_text[:4_000_000]
@@ -500,11 +646,11 @@ class Manager:
             if sized:
                 if target_raw is None:
                     target_raw = 1_000_000 if preset_id == "tiny" else 500_000_000
-                shape = sizing.estimate_shape(target_raw)
+                shape = sizing.estimate_shape(target_raw, disk_budget=disk_budget)
                 target = int(shape["target_params"])
                 if not scopes and not custom_text.strip():
                     scopes = ["general_knowledge"]
-                text, data_info = ds.build_corpus(scopes, custom_text, online, SCOPE_CACHE)
+                text, data_info = ds.build_corpus(scopes, custom_text, online, SCOPE_CACHE, omni=omni)
                 if not text.strip():
                     text = starter_text()
                     data_info = {"scopes": scopes, "chars": len(text), "sources": {}, "online": online}
@@ -544,9 +690,12 @@ class Manager:
                 }
 
             model_id = new_model_id(name)
-            mdir = MODELS / model_id
+            mdir = save_dir / model_id
             mdir.mkdir(parents=True, exist_ok=False)
             try:
+                need = int(shape.get("disk_bytes") or 0) if sized else 0
+                if need and shutil.disk_usage(save_dir).free < need + 64 * 1024 * 1024:
+                    raise ValueError("not enough free disk space in the selected save folder")
                 text = ds.clip_text(text)
                 (mdir / "data.txt").write_text(text, encoding="utf-8")
                 tokmod.save_tokenizer(tok, str(mdir / "tokenizer.json"))
@@ -599,10 +748,26 @@ class Manager:
                 phys = int(created.get("physical_params", info.get("physical_params", 0)))
                 virt = int(created.get("virtual_params", info.get("virtual_params", 0)))
                 cap = int(info.get("loops_capacity") or 64)
+                one_layer = max(1, phys // max(1, int(info.get("layers") or 1)))
+                min_disk = int(shape.get("min_disk_bytes") or 0) if sized else 0
+                if sized:
+                    min_disk = max(min_disk, sizing._disk_bytes(one_layer, quant))
                 preset_label = shape["label"] if sized else PRESETS[preset_id]["label"]
                 meta = {
                     "id": model_id,
                     "name": name,
+                    "dir": str(mdir),
+                    "omni": bool(omni),
+                    "disk_budget_bytes": int(shape.get("disk_budget_bytes") or 0) if sized else None,
+                    "optimal_disk_bytes": int(shape.get("optimal_disk_bytes") or 0) if sized else None,
+                    "optimal_disk_label": shape.get("optimal_disk_label") if sized else None,
+                    "min_disk_bytes": int(min_disk) if sized else None,
+                    "min_disk_label": sizing.fmt_bytes(min_disk) if sized else None,
+                    "fidelity_pct": shape.get("fidelity_pct") if sized else None,
+                    "fidelity_label": shape.get("fidelity_label") if sized else None,
+                    "capacity_pct": shape.get("capacity_pct") if sized else None,
+                    "optimal_layers": int(shape.get("layers") or 0) if sized else None,
+                    "optimal_loops": int(shape.get("loops") or 1) if sized else None,
                     "preset": "sized" if sized else preset_id,
                     "preset_label": preset_label,
                     "created_at": time.time(),
@@ -664,6 +829,7 @@ class Manager:
                     "dataset_examples": int(data_info.get("examples") or 0),
                 }
                 atomic_json(mdir / "meta.json", meta)
+                register_model(model_id, mdir)
                 BUS.publish({"event": "model_created", "model": meta})
                 return meta
             except Exception:
@@ -694,9 +860,9 @@ class Manager:
                           int(payload.get("hops") or meta.get("active_hops") or sizing.DEFAULT_HOPS)))
         meta["threads"] = threads
         meta["active_hops"] = hops
-        atomic_json(MODELS / model_id / "meta.json", meta)
+        atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         try:
-            (MODELS / model_id / "threads.cfg").write_text(str(threads), encoding="utf-8")
+            (model_dir(model_id, meta) / "threads.cfg").write_text(str(threads), encoding="utf-8")
         except OSError:
             pass
         BUS.publish({"event": "threads", "id": model_id, "threads": threads,
@@ -762,19 +928,19 @@ class Manager:
 
             for flag in ("pause.flag", "stop.flag"):
                 try:
-                    (MODELS / model_id / flag).unlink()
+                    (model_dir(model_id, meta) / flag).unlink()
                 except FileNotFoundError:
                     pass
 
-            threads_cfg = MODELS / model_id / "threads.cfg"
+            threads_cfg = model_dir(model_id, meta) / "threads.cfg"
             try:
                 threads_cfg.write_text(str(threads), encoding="utf-8")
             except OSError:
                 pass
             cmd = [
                 str(CORE), "train",
-                "--model", str(MODELS / model_id / meta.get("model_file", "model.arkmodel")),
-                "--tokens", str(MODELS / model_id / meta.get("tokens_file", "tokens.bin")),
+                "--model", str(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")),
+                "--tokens", str(model_dir(model_id, meta) / meta.get("tokens_file", "tokens.bin")),
                 "--steps", str(max(1, steps)),
                 "--batch", str(max(1, batch)),
                 "--ctx", str(max(8, ctx)),
@@ -786,8 +952,8 @@ class Manager:
                 "--threads", str(threads),
                 "--threads-cfg", str(threads_cfg),
                 "--hops", str(hops),
-                "--pause-flag", str(MODELS / model_id / "pause.flag"),
-                "--stop-flag", str(MODELS / model_id / "stop.flag"),
+                "--pause-flag", str(model_dir(model_id, meta) / "pause.flag"),
+                "--stop-flag", str(model_dir(model_id, meta) / "stop.flag"),
             ]
             if not curriculum:
                 cmd.append("--no-curriculum")
@@ -808,7 +974,7 @@ class Manager:
             meta["eta_sec"] = None
             if mode == "continuous":
                 meta["progress"] = 0.0
-            atomic_json(MODELS / model_id / "meta.json", meta)
+            atomic_json(model_dir(model_id, meta) / "meta.json", meta)
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
@@ -838,7 +1004,7 @@ class Manager:
             run.signal(signal.SIGCONT)
         run.status = "pausing"
         run.meta["status"] = "pausing"
-        atomic_json(MODELS / model_id / "meta.json", run.meta)
+        atomic_json(model_dir(model_id, meta) / "meta.json", run.meta)
         BUS.publish({"event": "status", "id": model_id, "status": "pausing"})
         return {"id": model_id, "status": "pausing"}
 
@@ -868,7 +1034,7 @@ class Manager:
             run = self._live_run(model_id)
         except ValueError:
             meta["status"] = "stopped"
-            atomic_json(MODELS / model_id / "meta.json", meta)
+            atomic_json(model_dir(model_id, meta) / "meta.json", meta)
             BUS.publish({"event": "status", "id": model_id, "status": "stopped"})
             return {"id": model_id, "status": "stopped"}
         run._stop_requested = True
@@ -880,7 +1046,7 @@ class Manager:
             run.proc.terminate()
         run.status = "stopping"
         meta["status"] = "stopping"
-        atomic_json(MODELS / model_id / "meta.json", meta)
+        atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         BUS.publish({"event": "status", "id": model_id, "status": "stopping"})
         return {"id": model_id, "status": "stopping"}
 
@@ -899,16 +1065,18 @@ class Manager:
             run = self.runs.get(model_id)
         if run and run.proc.poll() is None:
             raise ValueError("pause or stop training before changing scopes")
-        scopes = ds.normalize_scopes(payload.get("scopes") or [])
+        omni = bool(payload.get("omni"))
+        scopes = ds.omni_scope_ids() if omni else ds.normalize_scopes(payload.get("scopes") or [])
         if not scopes and not (payload.get("text") or payload.get("custom_text")):
             scopes = ["general_knowledge"]
         custom_text = payload.get("text") or payload.get("custom_text") or ""
         online = bool(payload.get("online"))
-        text, info = ds.build_corpus(scopes, custom_text, online, SCOPE_CACHE)
+        text, info = ds.build_corpus(scopes, custom_text, online, SCOPE_CACHE, omni=omni)
         if not text.strip():
             raise ValueError("select at least one scope or provide custom text")
-        ntok = self._write_dataset(MODELS / model_id, meta, text)
+        ntok = self._write_dataset(model_dir(model_id, meta), meta, text)
         meta["scopes"] = scopes
+        meta["omni"] = bool(omni)
         old_steps = meta.get("scope_steps") or {}
         old_tokens = meta.get("scope_tokens") or {}
         merged_steps = {k: int(v or 0) for k, v in old_steps.items()}
@@ -926,7 +1094,7 @@ class Manager:
         meta["dataset_buffer_bytes"] = int((info.get("buffer") or {}).get("bytes") or 0)
         meta["dataset_buffer_cap"] = int((info.get("buffer") or {}).get("cap_bytes") or ds.MAX_BUFFER_BYTES)
         meta["dataset_examples"] = int(info.get("examples") or 0)
-        atomic_json(MODELS / model_id / "meta.json", meta)
+        atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         BUS.publish({"event": "model_updated", "model": meta})
         return meta
 
@@ -950,7 +1118,7 @@ class Manager:
         if loops <= current:
             raise ValueError(f"choose a target above {sizing.fmt_params(int(meta.get('virtual_params') or 0))}")
         proc = subprocess.run(
-            [str(CORE), "expand", "--model", str(MODELS / model_id / meta.get("model_file", "model.arkmodel")),
+            [str(CORE), "expand", "--model", str(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")),
              "--loops", str(loops)],
             capture_output=True, text=True, timeout=60,
         )
@@ -969,9 +1137,113 @@ class Manager:
         meta["max_target_params"] = phys * cap
         meta["max_target_label"] = sizing.fmt_params(phys * cap)
         meta["status"] = "paused" if meta.get("status") == "paused" else meta.get("status", "ready")
-        atomic_json(MODELS / model_id / "meta.json", meta)
+        atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         BUS.publish({"event": "model_updated", "model": meta})
         return meta
+
+    def repack_model(self, model_id: str, payload: dict) -> dict:
+        meta = self.get_model(model_id)
+        if not meta:
+            raise ValueError("model not found")
+        with self.lock:
+            run = self.runs.get(model_id)
+        if run and run.proc.poll() is None:
+            raise ValueError("pause or stop training before changing disk size")
+        info = core_info(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel"))
+        old_layers = int(info.get("layers") or meta.get("layers") or 0)
+        old_loops = int(info.get("loops_max") or meta.get("loops_max") or 1)
+        cap = int(info.get("loops_capacity") or meta.get("capacity_loops") or sizing.CAPACITY_LOOPS)
+        old_phys = int(info.get("physical_params") or meta.get("physical_params") or 0)
+        if old_layers < 1 or old_phys < 1:
+            raise ValueError("model geometry unavailable")
+        quant = str(info.get("quant") or meta.get("quant") or "ternary")
+        old_virtual = old_phys * old_loops
+        old_disk = int(meta.get("disk_bytes") or 0)
+        optimal_layers = int(meta.get("optimal_layers") or old_layers)
+        optimal_loops = int(meta.get("optimal_loops") or old_loops)
+        optimal_disk = int(meta.get("optimal_disk_bytes") or 0)
+        if optimal_disk <= 0:
+            optimal_disk = sizing._disk_bytes(max(old_phys, old_virtual), quant)
+        min_disk = int(meta.get("min_disk_bytes") or 0)
+        if min_disk <= 0:
+            min_disk = max(1, optimal_disk // max(1, cap))
+
+        layers_raw = payload.get("layers")
+        loops_raw = payload.get("loops")
+        budget = sizing.parse_bytes(payload.get("disk_budget") or payload.get("budget_bytes"))
+        if layers_raw is not None:
+            new_layers = max(1, int(layers_raw))
+            new_loops = int(loops_raw) if loops_raw is not None else max(1, int(round(old_virtual / max(1, old_phys * new_layers / old_layers))))
+        elif loops_raw is not None:
+            new_loops = max(1, min(cap, int(loops_raw)))
+            new_layers = max(1, int(round(old_virtual / max(1, old_phys * new_loops / old_layers))))
+        else:
+            if budget is None:
+                budget = optimal_disk
+            budget = max(min_disk, min(optimal_disk, int(budget)))
+            if budget >= optimal_disk * 0.98:
+                new_layers, new_loops = optimal_layers, optimal_loops
+            else:
+                ratio = budget / max(1, optimal_disk)
+                new_layers = max(1, min(optimal_layers, int(round(optimal_layers * ratio))))
+                # keep the same virtual capacity by folding the remaining depth
+                new_loops = max(1, int(round(old_virtual / max(1, old_phys * new_layers / old_layers))))
+            new_loops = min(cap, max(1, new_loops))
+            if new_layers == old_layers and new_loops == old_loops:
+                # Nudge one step toward the requested direction.
+                if budget < old_disk and old_layers > 1:
+                    new_layers = old_layers - 1
+                elif budget > old_disk and new_layers < optimal_layers:
+                    new_layers = min(optimal_layers, old_layers + 1)
+                new_loops = max(1, min(cap, int(round(old_virtual / max(1, old_phys * new_layers / old_layers)))))
+        if new_layers > optimal_layers:
+            new_layers = optimal_layers
+        if new_layers < 1:
+            new_layers = 1
+        if new_layers == old_layers and new_loops == old_loops:
+            raise ValueError("model is already at this disk budget")
+        est_disk = sizing._disk_bytes(max(1, int(old_phys * new_layers / old_layers)), quant)
+        if est_disk > shutil.disk_usage(model_dir(model_id, meta)).free:
+            raise ValueError("not enough free disk space in the model save folder")
+
+        proc = subprocess.run(
+            [str(CORE), "repack", "--model",
+             str(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")),
+             "--layers", str(new_layers), "--loops", str(new_loops)],
+            capture_output=True, text=True, timeout=1800,
+        )
+        events = parse_event_lines(proc.stdout + "\n" + proc.stderr)
+        ev = next((e for e in events if e.get("event") == "repacked"), None)
+        if not ev or proc.returncode != 0:
+            err = next((e for e in events if e.get("event") == "error"), None)
+            raise RuntimeError((err or {}).get("message") or "repack failed")
+        new_info = core_info(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel"))
+        meta.update({
+            "layers": int(new_info.get("layers") or new_layers),
+            "loops_max": int(new_info.get("loops_max") or new_loops),
+            "cur_loops": 1,
+            "physical_params": int(new_info.get("physical_params") or 0),
+            "virtual_params": int(new_info.get("virtual_params") or 0),
+            "physical_label": sizing.fmt_params(int(new_info.get("physical_params") or 0)),
+            "virtual_label": sizing.fmt_params(int(new_info.get("virtual_params") or 0)),
+            "target_params": int(new_info.get("virtual_params") or 0),
+            "target_label": sizing.fmt_params(int(new_info.get("virtual_params") or 0)),
+            "disk_bytes": int(ev.get("bytes") or 0),
+            "disk_budget_bytes": int(budget or 0),
+            "disk_budget_label": sizing.fmt_bytes(budget or 0),
+            "optimal_layers": optimal_layers,
+            "optimal_loops": optimal_loops,
+            "optimal_disk_bytes": optimal_disk,
+            "optimal_disk_label": sizing.fmt_bytes(optimal_disk),
+            "min_disk_bytes": min_disk,
+            "min_disk_label": sizing.fmt_bytes(min_disk),
+        })
+        meta["fidelity_pct"], meta["fidelity_label"] = sizing._fold_fidelity(int(meta["loops_max"]))
+        meta["capacity_pct"] = round(100.0 * meta["physical_params"] / max(1, meta["target_params"]), 1)
+        meta["status"] = "paused" if meta.get("status") == "paused" else meta.get("status", "ready")
+        atomic_json(model_dir(model_id, meta) / "meta.json", meta)
+        BUS.publish({"event": "model_updated", "model": meta})
+        return {"model": meta, "repack": ev}
 
     def rename(self, model_id: str, payload: dict) -> dict:
         meta = self.get_model(model_id)
@@ -981,7 +1253,7 @@ class Manager:
         if not name:
             raise ValueError("name required")
         meta["name"] = name
-        atomic_json(MODELS / model_id / "meta.json", meta)
+        atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         BUS.publish({"event": "model_updated", "model": meta})
         return meta
 
@@ -996,10 +1268,12 @@ class Manager:
                 run.proc.wait(timeout=5)
             except Exception:
                 run.proc.kill()
-        d = MODELS / model_id
-        if not d.exists():
+        meta = self.get_model(model_id)
+        if not meta:
             raise ValueError("model not found")
+        d = model_dir(model_id, meta)
         shutil.rmtree(d)
+        unregister_model(model_id)
         BUS.publish({"event": "model_deleted", "id": model_id})
         return {"id": model_id, "deleted": True}
 
@@ -1024,7 +1298,7 @@ class Manager:
         hops = max(1, min(sizing.MAX_ACTIVE_HOPS, int(payload.get("hops") or meta.get("active_hops") or sizing.DEFAULT_HOPS)))
         cmd = [
             str(CORE), "generate",
-            "--model", str(MODELS / model_id / meta.get("model_file", "model.arkmodel")),
+            "--model", str(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")),
             "--prompt-tokens", ",".join(str(i) for i in ids),
             "--max-tokens", str(max_new),
             "--temp", str(temp),
@@ -1171,6 +1445,8 @@ class Handler(BaseHTTPRequestHandler):
                     "tile_mezo": True, "mezo_k": 4, "tile_refresh": 1,
                     "max_active_hops": sizing.MAX_ACTIVE_HOPS,
                     "max_virtual_params": sizing.MAX_TARGET,
+                    "default_home": str(MODELS),
+                    "folder_picker": bool(shutil.which("zenity") or shutil.which("osascript") or shutil.which("kdialog")),
                     "password": bool(PASSWORD),
                 })
             elif path == "/api/threads":
@@ -1185,10 +1461,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(catalog)
             elif path == "/api/scout":
                 self.send_json({"scout": ds.scout_status()})
+            elif path in ("/api/browse-folder", "/api/folders"):
+                q = urllib.parse.parse_qs(u.query)
+                raw = (q.get("path") or [None])[0]
+                self.send_json(folder_info(raw))
             elif path == "/api/estimate":
                 q = urllib.parse.parse_qs(u.query)
                 target = q.get("target", q.get("params", q.get("target_params", ["500000000"])))[0]
-                self.send_json(sizing.estimate_shape(target))
+                budget = (q.get("disk_budget") or q.get("budget") or [None])[0]
+                self.send_json(sizing.estimate_shape(target, disk_budget=budget))
             elif path == "/api/starter":
                 self._send(200, starter_text().encode("utf-8"), "text/plain; charset=utf-8")
             elif path == "/api/models":
@@ -1211,7 +1492,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not meta:
                             self.error_json(404, "model not found")
                             return
-                        f = MODELS / model_id / meta.get("model_file", "model.arkmodel")
+                        f = model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")
                         if not f.exists():
                             self.error_json(404, "file not found")
                             return
@@ -1305,7 +1586,11 @@ class Handler(BaseHTTPRequestHandler):
                 meta = MANAGER.create_model(payload)
                 self.send_json(meta)
             elif path == "/api/estimate":
-                self.send_json(sizing.estimate_shape(payload.get("target_params") or payload.get("params") or 500_000_000))
+                self.send_json(sizing.estimate_shape(
+                    payload.get("target_params") or payload.get("params") or 500_000_000,
+                    disk_budget=payload.get("disk_budget") or payload.get("budget_bytes")))
+            elif path in ("/api/browse-folder", "/api/folders"):
+                self.send_json(folder_info(payload.get("path"), bool(payload.get("pick"))))
             elif path == "/api/scopes/custom":
                 spec = ds.add_custom_scope(
                     payload.get("label") or payload.get("name") or payload.get("query") or "",
@@ -1354,6 +1639,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_json(MANAGER.rename(model_id, payload))
                     elif action == "expand":
                         self.send_json(MANAGER.expand_model(model_id, payload))
+                    elif action in ("repack", "disk", "resize"):
+                        self.send_json(MANAGER.repack_model(model_id, payload))
                     elif action == "scopes":
                         self.send_json(MANAGER.update_scopes(model_id, payload))
                     else:

@@ -68,9 +68,11 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
     f->kl_cap = f->ctx < 256 ? f->ctx : 256;
     f->kl_T = f->kl_cap;
     f->kl_Q = (int)m->hdr.kl_samples;
-    f->kl_layers = f->L;
+    f->kl_layers = f->L < 8 ? f->L : 8;
 
-    size_t nstate = (size_t)f->K_max * (size_t)f->L * (size_t)f->KH;
+    /* Recurrent memory is shared across folded physical layers: live RAM is
+       O(active hops * KV groups), never O(physical layers). */
+    size_t nstate = (size_t)f->K_max * (size_t)f->KH;
     f->S = falloc(nstate * (size_t)f->dh * (size_t)f->dh);
     f->z = falloc(nstate * (size_t)f->dh);
     f->logf = falloc(nstate);
@@ -108,14 +110,15 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
         size_t KH = (size_t)f->KH;
         size_t dh = (size_t)f->dh;
         f->kl_sample_pos = (int *)calloc(Q, sizeof(int));
-        f->kl_kexp = falloc((size_t)f->L * T * KH * dh);
-        f->kl_klin = falloc((size_t)f->L * T * KH * dh);
-        f->kl_v = falloc((size_t)f->L * T * KH * dh);
-        f->kl_p = falloc((size_t)f->L * T * KH);
-        f->kl_r = falloc((size_t)f->L * T * KH);
-        f->kl_logf = falloc((size_t)f->L * T * KH);
-        f->kl_qexp = falloc((size_t)f->L * Q * H * dh);
-        f->kl_qlin = falloc((size_t)f->L * Q * H * dh);
+        size_t KL = (size_t)f->kl_layers;
+        f->kl_kexp = falloc(KL * T * KH * dh);
+        f->kl_klin = falloc(KL * T * KH * dh);
+        f->kl_v = falloc(KL * T * KH * dh);
+        f->kl_p = falloc(KL * T * KH);
+        f->kl_r = falloc(KL * T * KH);
+        f->kl_logf = falloc(KL * T * KH);
+        f->kl_qexp = falloc(KL * Q * H * dh);
+        f->kl_qlin = falloc(KL * Q * H * dh);
     }
 
     if (!f->S || !f->z || !f->logf || !f->kv || !f->x || !f->h || !f->q ||
@@ -132,7 +135,7 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
 void ark_fwd_free(ark_fwd_t *f)
 {
     if (!f) return;
-    size_t nstate = (size_t)f->K_max * (size_t)f->L * (size_t)f->KH;
+    size_t nstate = (size_t)f->K_max * (size_t)f->KH;
     if (f->kv) {
         for (size_t i = 0; i < nstate; ++i) {
             free(f->kv[i].k);
@@ -172,7 +175,7 @@ void ark_fwd_reset(ark_fwd_t *f, int K, int ctx, int kl_on)
     f->ctx = ctx;
     f->kl_on = kl_on && ctx <= f->kl_cap;
     f->kl_T = ctx < f->kl_cap ? ctx : f->kl_cap;
-    size_t nstate = (size_t)f->K_max * (size_t)f->L * (size_t)f->KH;
+    size_t nstate = (size_t)f->K_max * (size_t)f->KH;
     memset(f->S, 0, nstate * (size_t)f->dh * (size_t)f->dh * sizeof(float));
     memset(f->z, 0, nstate * (size_t)f->dh * sizeof(float));
     memset(f->logf, 0, nstate * sizeof(float));
@@ -317,7 +320,7 @@ static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *
     const float tau = m->hdr.router_tau > 0.0f ? m->hdr.router_tau : 0.5f;
 
     for (int g = 0; g < KH; ++g) {
-        int idx = ((f->cur_hop * f->L + l) * KH + g);
+        int idx = (f->cur_hop * KH + g);
         float *S = f->S + (size_t)idx * (size_t)dh * (size_t)dh;
         float *z = f->z + (size_t)idx * (size_t)dh;
         ark_kv_t *cache = &f->kv[idx];

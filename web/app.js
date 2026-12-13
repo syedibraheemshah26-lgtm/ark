@@ -26,6 +26,10 @@
     busy: false,
     newTarget: 1_000_000,
     newScopes: ["general_knowledge"],
+    newBudget: null,
+    newOmni: false,
+    scopeOmni: false,
+    newFolder: null,
     estimate: null,
     health: null,
     lastStep: 0,
@@ -46,6 +50,7 @@
   }
   function fmtBytes(b) {
     b = Number(b) || 0;
+    if (b >= 1024 ** 4) return (b / 1024 ** 4).toFixed(2) + " TB";
     if (b >= 1024 ** 3) return (b / 1024 ** 3).toFixed(2) + " GB";
     if (b >= 1024 ** 2) return (b / 1024 ** 2).toFixed(1) + " MB";
     if (b >= 1024) return (b / 1024).toFixed(0) + " KB";
@@ -67,6 +72,25 @@
     if (!m) return 500_000_000;
     const mult = { "": 1, k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[m[2]];
     return Math.max(500_000, Math.min(1_000_000_000_000, Math.round(parseFloat(m[1]) * mult)));
+  }
+  function parseBytes(v) {
+    if (v == null || v === "") return null;
+    if (typeof v === "number") return Math.max(1, Math.round(v));
+    const s = String(v).trim().toLowerCase().replace(/,/g, "");
+    const m = s.match(/^([0-9]*\.?[0-9]+)\s*([kmgt]?)(i?b)?$/);
+    if (!m) return null;
+    const mult = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }[m[2]];
+    return Math.max(1, Math.round(parseFloat(m[1]) * mult));
+  }
+  function budgetToSlider(budget, minB, optB) {
+    minB = Math.max(1, Number(minB) || 1); optB = Math.max(minB, Number(optB) || minB);
+    if (optB <= minB) return 1000;
+    const t = Math.log(Math.max(minB, Number(budget) || optB) / minB) / Math.log(optB / minB);
+    return Math.round(clamp(t, 0, 1) * 1000);
+  }
+  function sliderToBudget(v, minB, optB) {
+    minB = Math.max(1, Number(minB) || 1); optB = Math.max(minB, Number(optB) || minB);
+    return Math.round(minB * Math.pow(optB / minB, clamp(Number(v) / 1000, 0, 1)));
   }
   function sliderToParams(v) {
     const min = Math.log10(1e6), max = Math.log10(1e12);
@@ -318,6 +342,9 @@
   function visibleScopes() {
     return S.scopes.filter((s) => !s.hidden);
   }
+  function omniScopeIds() {
+    return S.scopes.filter((s) => !s.hidden && !s.custom).map((s) => s.id);
+  }
   function scopeMatches(s, query) {
     if (!query) return true;
     const q = query.toLowerCase();
@@ -392,6 +419,8 @@
     const busy = ["training", "pausing", "stopping"].includes(m.status);
     if (!S.scopeDirty) S.selectedScopes = [...(m.scopes || [])];
     renderScopeLibrary("", S.selectedScopes, busy);
+    const ob = $("#omniBtn");
+    if (ob) ob.classList.toggle("active", !!S.scopeOmni);
     $("#scopeHint").textContent = busy ? "Pause training to edit scopes" : "Search, filter, or add a custom domain";
     $("#scopeStatus").textContent = S.scopeDirty ? "Unsaved scope changes" : `Active: ${(m.scopes || []).map(scopeLabel).join(" + ") || "none"}`;
     $("#applyScopesBtn").hidden = !S.scopeDirty || busy;
@@ -450,6 +479,7 @@
     const card = e.target.closest("[data-scope]");
     if (!card || card.disabled) return;
     const id = card.dataset.scope;
+    S.scopeOmni = false;
     if (S.selectedScopes.includes(id)) S.selectedScopes = S.selectedScopes.filter((x) => x !== id);
     else S.selectedScopes.push(id);
     markScopeDirty();
@@ -459,6 +489,7 @@
     const card = e.target.closest("[data-scope]");
     if (!card) return;
     const id = card.dataset.scope;
+    S.newOmni = false;
     if (S.newScopes.includes(id)) S.newScopes = S.newScopes.filter((x) => x !== id);
     else S.newScopes.push(id);
     renderNewScopes();
@@ -503,12 +534,38 @@
   bindScopeTools("");
   bindScopeTools("new");
 
+  $("#newOmniBtn").addEventListener("click", () => {
+    S.newOmni = true;
+    S.newScopes = omniScopeIds();
+    S.newScopeQuery = "";
+    S.newScopeCategory = "all";
+    renderNewScopes();
+    toast(`Frontier Omni-Scope armed · ${S.newScopes.length} domains`, "ok");
+  });
+  $("#newClearScopesBtn").addEventListener("click", () => {
+    S.newOmni = false;
+    S.newScopes = [];
+    renderNewScopes();
+  });
+  $("#omniBtn").addEventListener("click", () => {
+    S.scopeOmni = true;
+    S.selectedScopes = omniScopeIds();
+    markScopeDirty();
+    toast(`Frontier Omni-Scope armed · ${S.selectedScopes.length} domains`, "ok");
+  });
+  $("#clearScopesBtn").addEventListener("click", () => {
+    S.scopeOmni = false;
+    S.selectedScopes = [];
+    markScopeDirty();
+  });
+
   async function applyScopes() {
     if (!S.selected || !S.scopeDirty) return;
     const body = {
       scopes: S.selectedScopes,
       text: $("#customText").value,
       online: $("#trainOnline").checked,
+      omni: !!S.scopeOmni,
     };
     const btn = $("#applyScopesBtn");
     btn.disabled = true;
@@ -556,6 +613,7 @@
     $("#expandHint").textContent = busy ? "Pause training to expand capacity without losing weights." : `You can expand up to ${m.max_target_label || "—"} without starting over.`;
 
     renderTrainScopes(m, full);
+    renderDisk(m);
     renderScout(m.scout || S.scout);
 
     if (full) {
@@ -588,6 +646,35 @@
     );
     renderStatusStrip(m);
     renderScopeProgress(m);
+  }
+
+  function fidelityLabel(pct, fallback) {
+    pct = Number(pct) || 0;
+    if (pct >= 96) return "Full Capacity · 0% degradation";
+    if (pct >= 78) return "Balanced · light folding";
+    if (pct >= 55) return "Moderate Compression";
+    return "Ultra-Compact · high compression";
+  }
+
+  function renderDisk(m) {
+    if (!m) return;
+    const optB = Number(m.optimal_disk_bytes || m.disk_bytes || 0);
+    const minB = Number(m.min_disk_bytes || Math.max(1, Math.round(optB / Math.max(1, m.capacity_loops || 4096))) || 1);
+    const budget = Number(m.disk_budget_bytes || m.disk_bytes || optB);
+    const pct = Number(m.fidelity_pct ?? (budget >= optB ? 100 : 35));
+    const slider = $("#diskSlider");
+    if (slider) slider.value = budgetToSlider(budget, minB, optB);
+    $("#diskBudgetLabel").textContent = `${fmtBytes(budget)} · ${m.fidelity_label || fidelityLabel(pct)}`;
+    $("#diskSizeLabel").textContent = `now ${fmtBytes(m.disk_bytes)} · ${m.loops_max || 1}× folded · ${fmtNum(m.physical_params || 0)} physical`;
+    $("#diskFidelityLabel").textContent = `${pct.toFixed(0)}% ${fidelityLabel(pct)}`;
+    $("#diskFidelityBar").style.width = `${clamp(pct, 0, 100)}%`;
+    const busy = ["training", "pausing", "stopping"].includes(m.status);
+    $("#applyDiskBtn").disabled = busy;
+    $("#diskSlider").disabled = busy;
+    $("#diskHint").textContent = busy ? "Pause training before repacking" : "Drag left to squeeze · right to restore full fidelity";
+    $("#diskNote").textContent = busy
+      ? "Pause or stop training before shrinking or re-expanding the model."
+      : "Shrinking folds adjacent physical blocks and keeps per-loop Rank-4 adapters; expanding unrolls them again. Weights stay safe and live RAM stays under 150 MB.";
   }
 
   function renderStatusStrip(m) {
@@ -750,7 +837,9 @@
     $("#newModal").hidden = false;
     $("#modelName").value = "";
     S.newScopes = ["general_knowledge"];
+    S.newOmni = false;
     S.newTarget = 1_000_000;
+    S.newBudget = null;
     $("#onlineToggle").checked = false;
     $("#newCustomText").value = "";
     $("#newFileTags").innerHTML = "";
@@ -758,11 +847,14 @@
     $("#newLossWrap").hidden = true;
     renderNewScopes();
     setNewTarget(1_000_000);
+    loadFolder($("#newFolder").value || null);
   }
   function closeNew() { $("#newModal").hidden = true; }
 
   function setNewTarget(n) {
     S.newTarget = clamp(parseSize(n), 500_000, 1_000_000_000_000);
+    S.newBudget = null;
+    if ($("#newDiskSlider")) $("#newDiskSlider").value = 1000;
     $("#sizeInput").value = fmtNum(S.newTarget);
     $("#sizeSlider").value = paramsToSlider(S.newTarget);
     $$("#sizeChips .chip").forEach((b) => b.classList.toggle("active", Number(b.dataset.params) === S.newTarget));
@@ -775,19 +867,26 @@
     clearTimeout(previewTimer);
     previewTimer = setTimeout(async () => {
       try {
-        const est = await api("/api/estimate", { method: "POST", body: JSON.stringify({ target_params: S.newTarget }) });
+        const est = await api("/api/estimate", { method: "POST", body: JSON.stringify({ target_params: S.newTarget, disk_budget: S.newBudget }) });
         S.estimate = est;
         $("#previewTarget").textContent = est.target_label;
         $("#previewDisk").textContent = fmtBytes(est.disk_bytes);
         $("#previewRam").textContent = `~${est.ram_mb} MB`;
         $("#previewShape").textContent = `d${est.d_model} · ${est.layers}L · ${est.loops}×`;
+        $("#previewFidelity").textContent = `${Number(est.fidelity_pct).toFixed(0)}%`;
         $("#previewMax").textContent = est.max_target_label;
+        $("#newDiskBudget").textContent = `${fmtBytes(est.disk_budget_bytes)} · ${est.loops}× folded`;
+        $("#newFidelityLabel").textContent = `${Number(est.fidelity_pct).toFixed(0)}% ${fidelityLabel(est.fidelity_pct)}`;
+        $("#newFidelityBar").style.width = `${clamp(Number(est.fidelity_pct), 0, 100)}%`;
+        $("#newDiskSlider").value = budgetToSlider(est.disk_budget_bytes, est.min_disk_bytes, est.optimal_disk_bytes);
       } catch (_) { /* preview is optional */ }
     }, 180);
   }
 
   function renderNewScopes() {
     renderScopeLibrary("new", S.newScopes, false);
+    const b = $("#newOmniBtn");
+    if (b) b.classList.toggle("active", !!S.newOmni);
   }
 
   $("#newModelBtn").addEventListener("click", openNew);
@@ -801,6 +900,71 @@
   $("#sizeSlider").addEventListener("input", () => setNewTarget(sliderToParams($("#sizeSlider").value)));
   $("#sizeInput").addEventListener("change", () => setNewTarget($("#sizeInput").value));
   $("#newMode").addEventListener("change", () => { $("#newLossWrap").hidden = $("#newMode").value !== "target_loss"; });
+
+  $("#newDiskSlider").addEventListener("input", () => {
+    const est = S.estimate;
+    if (!est) return;
+    S.newBudget = sliderToBudget($("#newDiskSlider").value, est.min_disk_bytes, est.optimal_disk_bytes);
+    updatePreview();
+  });
+
+  async function loadFolder(path, pick = false) {
+    try {
+      const r = await api("/api/browse-folder", {
+        method: "POST",
+        body: JSON.stringify({ path: path || $("#newFolder").value || null, pick }),
+      });
+      S.newFolder = r.path;
+      $("#newFolder").value = r.path;
+      $("#folderInfo").textContent = `${fmtBytes(r.free_bytes)} free of ${fmtBytes(r.total_bytes)} on this drive`;
+      $("#quickFolders").innerHTML = (r.quick || []).map((p) =>
+        `<button type="button" class="quick-folder" data-folder="${esc(p)}">${esc(p)}</button>`
+      ).join("");
+    } catch (e) {
+      $("#folderInfo").textContent = e.message;
+    }
+  }
+  $("#browseFolderBtn").addEventListener("click", () => loadFolder($("#newFolder").value, true));
+  $("#newFolder").addEventListener("change", () => loadFolder($("#newFolder").value, false));
+  $("#quickFolders").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-folder]");
+    if (b) loadFolder(b.dataset.folder, false);
+  });
+
+  $("#diskSlider").addEventListener("input", () => {
+    const m = S.selected;
+    if (!m) return;
+    const optB = Number(m.optimal_disk_bytes || m.disk_bytes || 1);
+    const minB = Number(m.min_disk_bytes || Math.max(1, Math.round(optB / Math.max(1, m.capacity_loops || 4096))));
+    const budget = sliderToBudget($("#diskSlider").value, minB, optB);
+    const t = clamp(Math.log(budget / minB) / Math.max(1e-9, Math.log(optB / minB)), 0, 1);
+    const pct = 35 + 65 * t;
+    $("#diskBudgetLabel").textContent = `${fmtBytes(budget)} budget · ${fidelityLabel(pct)}`;
+    $("#diskFidelityLabel").textContent = `${pct.toFixed(0)}% ${fidelityLabel(pct)}`;
+    $("#diskFidelityBar").style.width = `${pct}%`;
+    $("#diskNote").textContent = `Apply to repack ${fmtBytes(m.disk_bytes)} → ${fmtBytes(budget)}. Current virtual capacity ${fmtNum(m.virtual_params)}.`;
+  });
+
+  $("#applyDiskBtn").addEventListener("click", async () => {
+    const m = S.selected;
+    if (!m) return;
+    const optB = Number(m.optimal_disk_bytes || m.disk_bytes || 1);
+    const minB = Number(m.min_disk_bytes || Math.max(1, Math.round(optB / Math.max(1, m.capacity_loops || 4096))));
+    const budget = sliderToBudget($("#diskSlider").value, minB, optB);
+    const btn = $("#applyDiskBtn");
+    btn.disabled = true;
+    btn.textContent = "Repacking…";
+    try {
+      const r = await api(`/api/models/${encodeURIComponent(m.id)}/repack`, {
+        method: "POST", body: JSON.stringify({ disk_budget: budget }),
+      });
+      S.selected = r.model;
+      await refreshModels();
+      renderAll(true);
+      toast(`Repacked to ${fmtBytes(r.model.disk_bytes)} · ${r.model.loops_max}× folded`, "ok");
+    } catch (e) { toast(e.message, "error"); }
+    finally { btn.disabled = false; btn.textContent = "Apply disk size"; }
+  });
 
   async function createModel() {
     if (S.busy) return;
@@ -821,6 +985,9 @@
         method: "POST",
         body: JSON.stringify({
           name, target_params: S.newTarget, scopes, text, online,
+          omni: !!S.newOmni,
+          disk_budget: S.newBudget,
+          save_dir: $("#newFolder").value.trim() || null,
           vocab: S.newTarget <= 2_000_000 ? 256 : 2048,
           threads: +$("#newThreads").value || 4,
           hops: +$("#newHops").value || 16,
