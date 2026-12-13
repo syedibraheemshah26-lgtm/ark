@@ -44,6 +44,17 @@ static int file_exists(const char *path)
     return 1;
 }
 
+static int read_threads_cfg(const char *path, int fallback)
+{
+    if (!path || !*path) return fallback;
+    FILE *f = fopen(path, "r");
+    if (!f) return fallback;
+    int n = fallback;
+    if (fscanf(f, "%d", &n) != 1) n = fallback;
+    fclose(f);
+    return n;
+}
+
 static uint64_t physical_params(const ark_model_t *m)
 {
     uint64_t n = 0;
@@ -165,13 +176,18 @@ int ark_cmd_info(int argc, char **argv)
            ",\"n_kv_heads\":%u,\"d_ff\":%u,\"layers\":%u,\"loops_max\":%u"
            ",\"loops_capacity\":%u,\"cur_loops\":%u,\"cur_ctx\":%u"
            ",\"vocab\":%u,\"quant\":\"%s\",\"retention_target\":%.4f"
-           ",\"train_steps\":%" PRIu64 ",\"train_tokens\":%" PRIu64 "}\n",
+           ",\"train_steps\":%" PRIu64 ",\"train_tokens\":%" PRIu64
+           ",\"tile_mezo\":1,\"mezo_k\":%d,\"tile_refresh\":%d"
+           ",\"hot_sparsity\":%.2f,\"default_hops\":%d,\"max_active_hops\":%d"
+           ",\"threads\":%d}\n",
            path, bytes, phys, phys * m.hdr.n_loops_max,
            phys * (m.hdr.cur_loops ? m.hdr.cur_loops : 1u),
            m.hdr.d_model, m.hdr.n_heads, m.hdr.n_kv_heads, m.hdr.d_ff,
            m.hdr.n_phys_layers, m.hdr.n_loops_max, loop_cap, m.hdr.cur_loops,
            m.hdr.cur_ctx, m.hdr.vocab_size, qname,
-           (double)m.hdr.retention_target, m.hdr.train_steps, m.hdr.train_tokens);
+           (double)m.hdr.retention_target, m.hdr.train_steps, m.hdr.train_tokens,
+           ARK_MEZO_K, ARK_TILE_REFRESH, 1.0 / (double)ARK_HOT_KEEP_DIV,
+           ARK_DEFAULT_HOPS, ARK_MAX_ACTIVE_HOPS, ark_default_threads());
     ark_model_close(&m);
     return 0;
 }
@@ -254,6 +270,9 @@ int ark_cmd_train(int argc, char **argv)
     uint64_t start_step = (uint64_t)strtoull(opt(argc, argv, "--start-step", "0"), NULL, 10);
     const char *pause_flag = opt(argc, argv, "--pause-flag", NULL);
     const char *stop_flag = opt(argc, argv, "--stop-flag", NULL);
+    const char *threads_cfg = opt(argc, argv, "--threads-cfg", NULL);
+    int threads = atoi(opt(argc, argv, "--threads", "0"));
+    int hops = atoi(opt(argc, argv, "--hops", "0"));
     float target_loss = (float)atof(opt(argc, argv, "--target-loss", "0"));
 
     ark_model_t m;
@@ -288,6 +307,10 @@ int ark_cmd_train(int argc, char **argv)
         if (loops > max_loops) loops = max_loops;
     }
 
+    if (threads <= 0) threads = read_threads_cfg(threads_cfg, ark_default_threads());
+    ark_set_threads(threads);
+    threads = ark_get_threads();
+
     int max_ctx = (int)m.hdr.max_seq;
     if (max_ctx < T) max_ctx = T;
     ark_fwd_t *fwd = ark_fwd_new(&m, max_ctx, 1);
@@ -297,6 +320,8 @@ int ark_cmd_train(int argc, char **argv)
         ark_model_close(&m);
         return 1;
     }
+    if (hops > 0) ark_fwd_set_hops(fwd, hops);
+    hops = fwd->active_hops;
 
     ark_tile_list_t tiles;
     if (ark_tiles_build(&m, ARK_TILE_BYTES, &tiles) != 0) {
@@ -333,20 +358,30 @@ int ark_cmd_train(int argc, char **argv)
     float last_loss = 0.0f, last_kl = 0.0f, last_ret = 0.0f;
     int stage = 0;
     int paused = 0, target_hit = 0;
-    static const int stage_ctx[4] = {512, 2048, 8192, 8192};
+    static const int stage_ctx[4] = {256, 512, 1024, 8192};
 
     printf("{\"event\":\"start\",\"model\":\"%s\",\"steps\":%" PRIu64
            ",\"start_step\":%" PRIu64 ",\"batch\":%d,\"ctx\":%d,\"loops\":%d"
            ",\"lr\":%.6f,\"ram_mb\":%.1f,\"tiles\":%zu"
-           ",\"physical_params\":%" PRIu64 "}\n",
+           ",\"physical_params\":%" PRIu64 ",\"threads\":%d,\"hops\":%d"
+           ",\"tile_mezo\":1,\"mezo_k\":%d,\"tile_refresh\":%d,\"hot_keep\":%.2f}\n",
            model_path, steps, base_steps, B, T, loops, (double)lr, ark_rss_mb(),
-           tiles.n, physical_params(&m));
+           tiles.n, physical_params(&m), threads, hops, ARK_MEZO_K,
+           ARK_TILE_REFRESH, 1.0 / (double)ARK_HOT_KEEP_DIV);
     fflush(stdout);
 
     for (uint64_t step = 1; step <= steps; ++step) {
         if (g_stop) break;
         if (file_exists(stop_flag)) { g_stop = 1; break; }
         if (file_exists(pause_flag)) { paused = 1; break; }
+
+        if (threads_cfg && *threads_cfg) {
+            int nt = read_threads_cfg(threads_cfg, threads);
+            if (nt != threads) {
+                ark_set_threads(nt);
+                threads = ark_get_threads();
+            }
+        }
 
         uint64_t gstep = base_steps + step;
         if (curriculum && gstep > 1 && stage_steps > 0 &&
@@ -370,9 +405,12 @@ int ark_cmd_train(int argc, char **argv)
                 batch[(size_t)b * T + t] = tok[off + (size_t)t];
         }
 
-        float kl = 0.0f, ret = 0.0f;
-        float loss = ark_mezo_step(&m, fwd, &tiles, batch, B, T, loops,
-                                   lr, seed, gstep, &kl, &ret);
+        float kl = 0.0f, ret = 0.0f, local_loss = 0.0f, hot_pct = 0.0f;
+        int active_tile = -1, used_threads = threads;
+        float loss = ark_mezo_step_tile(&m, fwd, &tiles, batch, B, T, loops,
+                                        lr, seed, gstep, &kl, &ret,
+                                        &active_tile, &local_loss, &hot_pct,
+                                        &used_threads);
         if (!isfinite(loss)) loss = 999.0f;
 
         m.hdr.train_steps = gstep;
@@ -402,11 +440,13 @@ int ark_cmd_train(int argc, char **argv)
                ",\"ppl\":%.4f,\"kl\":%.6f,\"retention\":%.4f,\"loops\":%d"
                ",\"ctx\":%d,\"ram_mb\":%.1f,\"tok_s\":%.1f,\"steps_s\":%.2f"
                ",\"disk_mb_s\":%.1f,\"lambda\":%.4f,\"tokens\":%" PRIu64
-               ",\"elapsed\":%.2f}\n",
+               ",\"elapsed\":%.2f,\"tile\":%d,\"local_loss\":%.6f"
+               ",\"hot_pct\":%.4f,\"threads\":%d,\"hops\":%d}\n",
                gstep, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
                (double)kl, (double)ret, loops, T, ark_rss_mb(), tok_s, steps_s,
                disk_mbs, (double)m.hdr.budget_lambda, tokens_seen,
-               now - t0);
+               now - t0, active_tile, (double)local_loss, (double)hot_pct,
+               used_threads, fwd->active_hops);
         fflush(stdout);
 
         if (target_loss > 0.0f && loss <= target_loss) {
@@ -473,6 +513,7 @@ int ark_cmd_generate(int argc, char **argv)
     int top_k = atoi(opt(argc, argv, "--top-k", "40"));
     uint64_t seed = (uint64_t)strtoull(opt(argc, argv, "--seed", "0"), NULL, 10);
     int want_trace = has_flag(argc, argv, "--trace");
+    int hops = atoi(opt(argc, argv, "--hops", "0"));
 
     int32_t *prompt = NULL;
     int np = 0;
@@ -497,6 +538,8 @@ int ark_cmd_generate(int argc, char **argv)
         free(prompt);
         return 1;
     }
+    if (hops > 0) ark_fwd_set_hops(fwd, hops);
+    hops = fwd->active_hops;
     int32_t *out = (int32_t *)calloc((size_t)(max_new > 0 ? max_new : 1), sizeof(int32_t));
     int *tk = (int *)calloc((size_t)(np + max_new + 1), sizeof(int));
     int *tt = (int *)calloc((size_t)(np + max_new + 1), sizeof(int));
@@ -507,8 +550,8 @@ int ark_cmd_generate(int argc, char **argv)
     } else {
         printf("{\"event\":\"generated\",\"tokens\":[");
         for (int i = 0; i < n; ++i) printf("%s%d", i ? "," : "", (int)out[i]);
-        printf("],\"prompt_len\":%d,\"ram_mb\":%.1f,\"loops\":%u,\"trace\":[",
-               np, ark_rss_mb(), m.hdr.cur_loops);
+        printf("],\"prompt_len\":%d,\"ram_mb\":%.1f,\"loops\":%u,\"hops\":%d,\"trace\":[",
+               np, ark_rss_mb(), m.hdr.cur_loops, fwd->active_hops);
         if (want_trace) {
             for (int i = 0; i < np; ++i)
                 printf("%s{\"retained\":%d,\"total\":%d}", i ? "," : "", tk[i], tt[i]);

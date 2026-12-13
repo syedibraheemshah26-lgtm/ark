@@ -1,8 +1,13 @@
 CC ?= cc
-CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Wpedantic -fno-math-errno
+CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Wpedantic -Wno-unknown-pragmas -fno-math-errno
 LDFLAGS ?= -lm
 CORE_SRC = core/ark_math.c core/ark_stream.c core/ark_train.c core/main.c
 CORE_HDR = core/ark_core.h
+
+# Probe optional OpenMP and AVX2 so the same Makefile also works on ARM/Termux.
+OMPFLAGS := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fopenmp -x c - -o /dev/null 2>/dev/null && echo -fopenmp)
+SIMDFLAGS := $(shell printf 'int main(void){return 0;}\n' | $(CC) -mavx2 -x c - -o /dev/null 2>/dev/null && echo -mavx2)
+CFLAGS += $(OMPFLAGS) $(SIMDFLAGS)
 
 .PHONY: all core run test clean
 

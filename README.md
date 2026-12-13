@@ -23,7 +23,7 @@ The installer detects Linux, macOS, WSL/MSYS2, or Android Termux, installs missi
 
 In the dashboard:
 
-1. Click **+ New Model**. Pick a target size with the chips or slider (1 M → 10 B, or type any size).
+1. Click **+ New Model**. Pick a target size with the chips or slider (1 M → 1 T virtual, or type any size).
 2. Select **training scopes**: Reasoning & Logic, Coding & Algorithms, UI/UX & Web Design, 3D Web & Shaders, Agentic Tool-Use, and General Knowledge. Each scope has a bundled offline corpus; optional **Auto-fetch fresh examples** pulls public Hugging Face rows when the network is available.
 3. Choose a **pace** — Continuous until you pause, Quick Warmup (500 steps), Skill Pass (5,000), Deep Run (25,000), or Target loss — then press **Create & Start Training**.
 4. Watch the shared progress bar, ETA, per-scope step counts, loss/perplexity, throughput, RAM, disk streaming, KV retention, and unfolded depth update live in **Advanced Telemetry**.
@@ -85,13 +85,26 @@ You choose the **virtual parameter target**; ArkForge solves for the physical sh
 
 | Target | Example shape | Virtual params | Disk | Estimated engine RAM |
 |---|---|---:|---:|---:|
-| **Instant Demo · 1 M** | d96 · 2 layers · 4× folded · FP32 · char tokenizer | ~0.91 M | ~0.9 MB | ~31 MB |
-| **50 M** | d512 · 6 layers · 2× folded · ternary | ~50 M | ~5 MB | ~39 MB |
-| **500 M** | d1536 · 6 layers · 3× folded · ternary | ~509 M | ~35 MB | ~57 MB |
-| **2 B** | d2048 · 8 layers · 4× folded · ternary | ~1.98 B | ~102 MB | ~68 MB |
-| **10 B** | d2048 · 20 layers · 8× folded · ternary | ~9.81 B | ~251 MB | ~76 MB |
+| **Instant Demo · 1 M** | d96 · 2 layers · 3× folded · FP32 · char tokenizer | ~936 K | ~1.3 MB | ~31 MB |
+| **500 M** | d1536 · 6 layers · 3× folded · ternary | ~511 M | ~35 MB | ~57 MB |
+| **2 B** | d1280 · 3 layers · 32× folded · ternary | ~2.01 B | ~13 MB | ~50 MB |
+| **10 B** | d1792 · 4 layers · 64× folded · ternary | ~10.01 B | ~32 MB | ~60 MB |
+| **100 B** | d768 · 37 layers · 400× folded · ternary | ~99.9 B | ~51 MB | ~62 MB |
+| **1 T** | d1792 · 5 layers · 4096× folded · ternary | ~989 B | ~49 MB | ~61 MB |
 
-“Virtual” params = physical params × loop count. Only physical weights live on disk. The dashboard preview shows the exact disk size, RAM estimate, shape, and the maximum size the physical weights can expand to (up to 64 fold-loops).
+“Virtual” params = physical params × loop count. Only physical weights live on disk. The dashboard preview shows the exact disk size, RAM estimate, shape, and the maximum size the physical weights can expand to (up to 4096 fold-loops).
+
+### Breakthrough: O(1) virtual scaling
+
+The engine stores one compact physical brain and reuses it with a **mixture of loops**:
+
+- **Loop capacity** comes from a small set of per-step embeddings/gates and QK adapters. Adding virtual layers adds a few kilobytes, not another full transformer.
+- **Active hop budget** is bounded at 32 (default 16). A forward pass visits at most 32 loop slots, not all `K` virtual layers, so compute and RAM stay flat as `K` grows from 1 to 4096.
+- **Recurrent state** is sized by the hop budget (`K_max = 32`), never by the virtual loop count.
+- **Tile-subspace MeZO** trains only the 2 MB tile under the cursor, with an O(1) evaluation pass capped at 2–64 tokens. No backward graph, no optimizer file, no full-model activation cache.
+- **Live controls:** set compute threads and active loop hops in the New Model dialog; thread changes are picked up between steps via `threads.cfg`.
+
+The result: a ~50 MB file can expose ~1 T virtual parameters while the engine stays around 60 MB of RAM.
 
 ### Training scopes
 
@@ -148,7 +161,7 @@ The router is trained with the paper’s **sampled-query KL distillation loss**:
 
 Only `L_phys` physical blocks are stored. Hidden states loop through them `K` times, with tiny per-loop step embeddings and gates. A per-layer depth router lets easy tokens exit early. A model with 20 physical blocks and 8 loops behaves like a 160-layer virtual stack while storing 20 layers of weights.
 
-The training curriculum unfolds automatically: `1 loop / 256 ctx → 2 / 512 → 4 / 2048 → 8 / 8192`, as loss allows.
+The training curriculum unfolds automatically: `1 loop / 256 ctx → 2 / 512 → 4 / 1024 → 8 / 8192`, as loss allows. A 4096-loop model still visits only the active hop budget (≤32) per token.
 
 ### 3. “Chocolate Drip” out-of-core streaming
 

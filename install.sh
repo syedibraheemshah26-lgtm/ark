@@ -98,11 +98,12 @@ if [ -z "$CC_BIN" ]; then
   fi
 fi
 
-BASE_FLAGS="-O3 -std=c11 -Wall -Wextra -Wpedantic -fno-math-errno"
+BASE_FLAGS="-O3 -std=c11 -Wall -Wextra -Wpedantic -Wno-unknown-pragmas -fno-math-errno"
 ARCH_FLAGS=""
 OMP_FLAGS=""
 
-tmpc="$(mktemp 2>/dev/null || echo /tmp/ark_probe_$$.c)"
+tmpc="$(mktemp 2>/dev/null || echo /tmp/ark_probe_$$)"
+case "$tmpc" in *.c) ;; *) tmpc="$tmpc.c" ;; esac
 printf 'int main(void){return 0;}\n' > "$tmpc"
 probe() {
   "$CC_BIN" "$@" "$tmpc" -o "$tmpc.bin" >/dev/null 2>&1 && { rm -f "$tmpc.bin"; return 0; } || return 1

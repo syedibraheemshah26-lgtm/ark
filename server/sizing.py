@@ -1,18 +1,19 @@
 """Target-parameter sizing for ArkForge.
 
-The model stores only physical weights. Virtual capacity is physical params
-times the fold-loop count, so we choose the smallest physical shape that hits
-the requested virtual target while keeping the streamed engine inside a
-low-end RAM budget.
+Physical weights stay compact while virtual capacity comes from O(1) mixture-
+of-loops.  The solver chooses a ternary brain in the 150M-250M range for large
+targets, then folds it up to 4096 times.  Forward cost depends on the active
+hop budget (<=32), not on the virtual loop count.
 """
 
 from __future__ import annotations
 
-import math
 import re
 
-CAPACITY_LOOPS = 64
-MAX_TARGET = 20_000_000_000
+CAPACITY_LOOPS = 4096
+MAX_TARGET = 1_000_000_000_000
+MAX_ACTIVE_HOPS = 32
+DEFAULT_HOPS = 16
 
 D_CANDIDATES = (96, 128, 192, 256, 384, 512, 640, 768, 1024, 1280, 1536, 1792, 2048)
 
@@ -48,7 +49,15 @@ def _physical(d: int, ff: int, layers: int, vocab: int, heads: int,
               kv_heads: int, lora: int = 4, capacity: int = CAPACITY_LOOPS) -> int:
     dh = d // heads
     kvw = kv_heads * dh
-    base = 2 * vocab * d + d + 2 * capacity * d
+    step_cap = min(capacity, 64)
+    adapter_cap = step_cap
+    base = (
+        2 * vocab * d
+        + d
+        + 2 * step_cap * d
+        + d
+        + 2 * adapter_cap * lora * d
+    )
     per = (
         2 * d * d
         + 2 * kvw * d
@@ -63,7 +72,7 @@ def _physical(d: int, ff: int, layers: int, vocab: int, heads: int,
 
 
 def _ram_mb(d: int, layers: int, quant: str, vocab: int) -> float:
-    base = 24.0 + d * 0.018 + min(layers, 24) * 0.7 + vocab * 0.0006
+    base = 24.0 + d * 0.018 + min(layers, 32) * 0.7 + vocab * 0.0006
     if quant == "fp32":
         base += 4.0
     return round(base, 1)
@@ -84,11 +93,17 @@ def _desired_loops(target: int) -> int:
         return 2
     if target < 1_000_000_000:
         return 3
-    if target < 3_000_000_000:
+    if target < 2_000_000_000:
         return 4
-    if target < 8_000_000_000:
-        return 6
-    return 8
+    if target < 10_000_000_000:
+        return 32
+    if target < 50_000_000_000:
+        return 64
+    if target < 200_000_000_000:
+        return 400
+    if target < 1_000_000_000_000:
+        return 1024
+    return 4096
 
 
 def estimate_shape(target_params, quant: str | None = None,
@@ -108,23 +123,24 @@ def estimate_shape(target_params, quant: str | None = None,
     vocab = int(vocab or 2048)
     quant = quant if quant in ("ternary", "int4") else "ternary"
     desired = _desired_loops(target)
+    hyper = target >= 10_000_000_000
     best = None
     for d in D_CANDIDATES:
         heads = 8 if d <= 384 else 16
-        kv_heads = 2 if d <= 384 else 4
+        kv_heads = 2 if d <= 1024 else 4
         if d % heads != 0:
             continue
         for ff_mult in (3, 4):
             ff = d * ff_mult
-            for layers in range(2, 33):
+            for layers in range(2, 49):
                 phys = _physical(d, ff, layers, vocab, heads, kv_heads)
                 loops = max(1, min(CAPACITY_LOOPS, round(target / max(1, phys))))
                 virtual = phys * loops
                 err = abs(virtual - target) / target
-                if err > 0.22:
+                if err > (0.28 if hyper else 0.22):
                     continue
                 ram = _ram_mb(d, layers, quant, vocab)
-                if ram > 220.0:
+                if ram > 130.0:
                     continue
                 score = (
                     err * 100.0
@@ -132,17 +148,24 @@ def estimate_shape(target_params, quant: str | None = None,
                     + layers * 0.2
                     + max(0, d - 2048) / 128.0
                 )
+                if hyper:
+                    if phys < 120_000_000:
+                        score += 80.0 + (120_000_000 - phys) / 2_000_000.0
+                    elif phys > 250_000_000:
+                        score += 80.0 + (phys - 250_000_000) / 2_000_000.0
+                    if loops < 32:
+                        score += 40.0
                 if best is None or score < best[0]:
                     best = (score, d, ff, layers, loops, heads, kv_heads, phys, ram)
     if best is None:
-        # Conservative fallback: deep shape.
-        d, ff, layers, loops = 2048, 8192, 20, 8
-        heads, kv_heads = 16, 4
+        # Conservative 10B-class hyper-folded fallback.
+        d, ff, layers, loops = 768, 2304, 24, 64
+        heads, kv_heads = 16, 2
         phys = _physical(d, ff, layers, vocab, heads, kv_heads)
         return _result(target, d, ff, layers, loops, heads, kv_heads, vocab,
-                       quant, phys, "Custom")
+                       quant, phys, "Hyper-Folded")
     _, d, ff, layers, loops, heads, kv_heads, phys, ram = best
-    label = fmt_params(target) if abs(phys * loops - target) / target > 0.01 else fmt_params(target)
+    label = fmt_params(phys * loops)
     return _result(target, d, ff, layers, loops, heads, kv_heads, vocab, quant,
                    phys, label)
 
@@ -175,6 +198,14 @@ def _result(target, d, ff, layers, loops, heads, kv_heads, vocab, quant,
         "max_target_params": int(max_target),
         "max_target_label": fmt_params(max_target),
         "max_seq": 8192 if target >= 8_000_000_000 else (4096 if target >= 2_000_000_000 else 2048),
+        "start_ctx": 64,
+        "tile_mezo": True,
+        "mezo_k": 4,
+        "tile_refresh": 25,
+        "hot_sparsity": 0.10,
+        "default_hops": DEFAULT_HOPS,
+        "max_active_hops": MAX_ACTIVE_HOPS,
+        "hyper_folded": bool(target >= 2_000_000_000),
     }
 
 

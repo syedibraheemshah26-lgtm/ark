@@ -121,6 +121,7 @@ int ark_model_open(ark_model_t *m, const char *path, int writable)
 {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
+    m->cap_tensor = -1;
     m->writable = writable;
     snprintf(m->path, sizeof(m->path), "%s", path);
 
@@ -179,6 +180,9 @@ void ark_model_close(ark_model_t *m)
     free(m->mm_buf[1]);
     m->mm_buf[0] = m->mm_buf[1] = NULL;
     m->mm_cap = 0;
+    free(m->cap_x);
+    free(m->cap_y);
+    m->cap_x = m->cap_y = NULL;
     if (!m->map) return;
     if (m->writable) memcpy(m->map, &m->hdr, sizeof(m->hdr));
 #if defined(ARK_HAVE_MMAP)
@@ -232,8 +236,10 @@ int ark_preset_config(const char *name, ark_header_t *hdr)
         hdr->d_model = 1536; hdr->n_heads = 16; hdr->n_kv_heads = 4;
         hdr->d_ff = 6144; hdr->n_phys_layers = 15; hdr->n_loops_max = 4;
     } else if (strcmp(name, "deep") == 0) {
-        hdr->d_model = 2048; hdr->n_heads = 16; hdr->n_kv_heads = 4;
-        hdr->d_ff = 8192; hdr->n_phys_layers = 20; hdr->n_loops_max = 8;
+        /* 24 physical layers folded 64x: ~10B virtual, ~34 MB on disk. */
+        hdr->d_model = 768; hdr->n_heads = 16; hdr->n_kv_heads = 2;
+        hdr->d_ff = 2304; hdr->n_phys_layers = 24; hdr->n_loops_max = 64;
+        hdr->max_seq = 8192;
     } else {
         return -2;
     }
@@ -275,11 +281,16 @@ static int build_tensor_spec(ark_header_t *h, ark_tensor_entry_t *e)
     uint32_t ioq = (h->flags & (ARK_FLAG_FP32_IO | ARK_FLAG_FP32_ALL)) ? ARK_Q_FP32 : bulk;
 
     uint32_t loop_cap = h->reserved[0] ? h->reserved[0] : h->n_loops_max;
+    uint32_t step_cap = loop_cap < 64u ? loop_cap : 64u;
+    uint32_t adapter_cap = step_cap;
     if (add_tensor(h, e, &n, "tok_emb", h->vocab_size, d, ioq) < 0) return -1;
     if (add_tensor(h, e, &n, "lm_head", h->vocab_size, d, ioq) < 0) return -1;
     if (add_tensor(h, e, &n, "final_norm", d, 1, ARK_Q_FP32) < 0) return -1;
-    if (add_tensor(h, e, &n, "step_emb", loop_cap, d, ARK_Q_FP32) < 0) return -1;
-    if (add_tensor(h, e, &n, "step_gate", loop_cap, d, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "step_emb", step_cap, d, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "step_gate", step_cap, d, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "loop_jump", d, 1, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "loop_loraA", adapter_cap * lr, d, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "loop_loraB", adapter_cap * d, lr, ARK_Q_FP32) < 0) return -1;
 
     for (uint32_t l = 0; l < h->n_phys_layers; ++l) {
         char nm[ARK_NAME_LEN];
@@ -317,12 +328,13 @@ static int build_tensor_spec(ark_header_t *h, ark_tensor_entry_t *e)
     return n;
 }
 
-static void init_f32_value(const char *name, float *v, size_t n, uint64_t *rng)
+static void init_f32_value(const char *name, float *v, size_t n, uint32_t d_model,
+                           uint64_t *rng)
 {
     float base = 0.0f;
     int kind = 0; /* 0 random, 1 one, 2 zero */
     if (strstr(name, "norm")) { base = 1.0f; kind = 1; }
-    else if (strstr(name, "router_bias")) { base = -0.6f; kind = 1; }
+    else if (strstr(name, "router_bias")) { base = -0.07f * sqrtf((float)d_model); kind = 1; }
     else if (strstr(name, "forget_bias")) { base = 2.0f; kind = 1; }
     else if (strstr(name, "depth_bias")) { base = -2.0f; kind = 1; }
     else if (strstr(name, "step_gate")) { kind = 2; }
@@ -401,11 +413,11 @@ int ark_model_create(const char *path, ark_header_t *hdr, int verbose)
     if (hdr->kl_weight <= 0.0f) hdr->kl_weight = 0.05f;
     if (hdr->budget_lambda <= 0.0f) hdr->budget_lambda = 0.1f;
     if (hdr->n_loops_max == 0) hdr->n_loops_max = 1;
-    if (hdr->reserved[0] < hdr->n_loops_max) hdr->reserved[0] = 64;
     if (hdr->reserved[0] < hdr->n_loops_max) hdr->reserved[0] = hdr->n_loops_max;
+    if (hdr->reserved[0] < 4096u) hdr->reserved[0] = 4096u;
     if (hdr->max_seq == 0) hdr->max_seq = 2048;
     hdr->cur_loops = 1;
-    hdr->cur_ctx = 256;
+    hdr->cur_ctx = 64;
     hdr->created_unix = ark_unix_time();
     if (hdr->rng_seed == 0) hdr->rng_seed = 1234567;
 
@@ -463,7 +475,7 @@ int ark_model_create(const char *path, ark_header_t *hdr, int verbose)
             size_t nf = rows * cols;
             float *vals = (float *)malloc(nf * sizeof(float));
             if (!vals) { fclose(f); free(block); return -8; }
-            init_f32_value(t->name, vals, nf, &rng);
+            init_f32_value(t->name, vals, nf, hdr->d_model, &rng);
             if (fwrite(vals, sizeof(float), nf, f) != nf) {
                 free(vals); fclose(f); free(block); return -7;
             }
@@ -524,6 +536,20 @@ int ark_model_create(const char *path, ark_header_t *hdr, int verbose)
 /* Tile list for MeZO                                                  */
 /* ------------------------------------------------------------------ */
 
+static int tile_priority(const char *name)
+{
+    if (strstr(name, "router") || strstr(name, "forget") ||
+        strstr(name, "depth") || strstr(name, "step_") ||
+        strstr(name, "out_gate") || strstr(name, "lora"))
+        return 0;
+    if (strstr(name, "Wq") || strstr(name, "Wk") ||
+        strstr(name, "Wv") || strstr(name, "Wo"))
+        return 1;
+    if (strstr(name, "W1") || strstr(name, "W3") || strstr(name, "W2"))
+        return 2;
+    return 3;
+}
+
 int ark_tiles_build(ark_model_t *m, size_t tile_bytes, ark_tile_list_t *out)
 {
     if (!m || !out) return -1;
@@ -551,6 +577,19 @@ int ark_tiles_build(ark_model_t *m, size_t tile_bytes, ark_tile_list_t *out)
             out->v[out->n].row_count = (uint32_t)nr;
             out->n++;
         }
+    }
+    /* Stable insertion sort: routers/gates and loop adapters stream first. */
+    for (size_t i = 1; i < out->n; ++i) {
+        ark_tile_ref_t key = out->v[i];
+        int kp = tile_priority(m->tensors[key.tensor].name);
+        size_t j = i;
+        while (j > 0) {
+            int jp = tile_priority(m->tensors[out->v[j - 1].tensor].name);
+            if (jp < kp || (jp == kp && out->v[j - 1].tensor <= key.tensor)) break;
+            out->v[j] = out->v[j - 1];
+            --j;
+        }
+        out->v[j] = key;
     }
     return 0;
 }

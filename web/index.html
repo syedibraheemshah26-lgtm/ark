@@ -84,7 +84,7 @@
             <div class="depth-row">
               <span>Fold depth</span>
               <div class="ladder" id="loopLadder">
-                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span><span data-k="16">16×</span>
+                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span><span data-k="16">16×</span><span data-k="32">32×</span><span data-k="64">64×</span><span data-k="256">256×</span><span data-k="1024">1K×</span><span data-k="4096">4K×</span>
               </div>
               <b id="depthLabel">—</b>
             </div>
@@ -216,6 +216,7 @@
             <div><label>Retained</label><b id="xRetained">—</b></div>
             <div><label>Folded</label><b id="xFolded">—</b></div>
             <div><label>Loops</label><b id="xLoops">—</b></div>
+            <div><label>Active hops</label><b id="xHops">—</b></div>
             <div><label>Engine RAM</label><b id="xRam">—</b></div>
           </div>
           <div class="xray-note" id="xrayNote"></div>
@@ -285,9 +286,12 @@
             <div><label>Recurrent compression</label><b id="compression">1 : 9</b></div>
             <div><label>Unfolded depth</label>
               <div class="ladder" id="telemetryLadder">
-                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span><span data-k="16">16×</span>
+                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span><span data-k="16">16×</span><span data-k="32">32×</span><span data-k="64">64×</span><span data-k="256">256×</span><span data-k="1024">1K×</span><span data-k="4096">4K×</span>
               </div>
             </div>
+            <div><label>Active loop hops</label><b id="hopsVal">—</b></div>
+            <div><label>Hot neurons / tile MeZO</label><b id="tileVal">—</b></div>
+            <div><label>Compute threads</label><b id="threadsVal">—</b></div>
             <div><label>Context window</label><b id="ctxVal">—</b></div>
           </div>
         </div>
@@ -313,8 +317,9 @@
       <button class="chip" data-params="50000000" type="button">50M</button>
       <button class="chip" data-params="500000000" type="button" title="Pocket Phone · ~40 MB disk · under 80 MB RAM">Pocket Phone <b>500M</b></button>
       <button class="chip" data-params="2000000000" type="button" title="Potato Laptop · ~120 MB disk · under 150 MB RAM">Potato Laptop <b>2B</b></button>
-      <button class="chip" data-params="5000000000" type="button">5B</button>
-      <button class="chip" data-params="10000000000" type="button" title="Deep Folded · ~250 MB disk · under 220 MB RAM">Deep Folded <b>10B</b></button>
+      <button class="chip" data-params="10000000000" type="button" title="Hyper-Folded 10B · ~34 MB disk · under 80 MB RAM">Hyper-Folded <b>10B</b></button>
+      <button class="chip" data-params="100000000000" type="button" title="100B virtual · ~50 MB disk · O(1) loop jumps">Century <b>100B</b></button>
+      <button class="chip" data-params="1000000000000" type="button" title="1T virtual · ~50 MB disk · 4096 folds, 32 active hops">Trillion <b>1T</b></button>
     </div>
 
     <div class="size-slider-row">
@@ -372,6 +377,10 @@
       </select>
     </label>
     <label class="field" id="newLossWrap" hidden>Target loss<input id="newTargetLoss" type="number" value="1.8" min="0.1" step="0.1"></label>
+    <div class="grid-2 compact-grid">
+      <label class="field">Compute threads<input id="newThreads" type="number" value="4" min="1" step="1"></label>
+      <label class="field">Active loop hops<input id="newHops" type="number" value="16" min="1" max="32" step="1"></label>
+    </div>
 
     <button class="btn primary big create-btn" id="createBtn" type="button">
       <span class="btn-label">Create &amp; Start Training</span>

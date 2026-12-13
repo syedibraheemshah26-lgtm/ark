@@ -47,7 +47,14 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
     if (!f) return NULL;
 
     f->K = (int)m->hdr.n_loops_max;
-    f->K_max = f->K;
+    f->K_max = ARK_MAX_ACTIVE_HOPS;
+    f->active_hops = f->K < ARK_DEFAULT_HOPS ? f->K : ARK_DEFAULT_HOPS;
+    if (f->active_hops < 1) f->active_hops = 1;
+    f->hops_req = f->active_hops;
+    f->adapter_cap = (int)(m->hdr.reserved[0] ? m->hdr.reserved[0] : 64u);
+    if (f->adapter_cap > 64) f->adapter_cap = 64;
+    if (f->adapter_cap < 1) f->adapter_cap = 1;
+    f->step_cap = f->adapter_cap;
     f->L = (int)m->hdr.n_phys_layers;
     f->KH = (int)m->hdr.n_kv_heads;
     f->H = (int)m->hdr.n_heads;
@@ -58,12 +65,12 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
     f->ctx = max_ctx > 0 ? max_ctx : (int)m->hdr.max_seq;
     f->ctx_max = f->ctx;
     f->kl_on = kl_on;
-    f->kl_cap = f->ctx < 512 ? f->ctx : 512;
+    f->kl_cap = f->ctx < 256 ? f->ctx : 256;
     f->kl_T = f->kl_cap;
     f->kl_Q = (int)m->hdr.kl_samples;
     f->kl_layers = f->L;
 
-    size_t nstate = (size_t)f->K * (size_t)f->L * (size_t)f->KH;
+    size_t nstate = (size_t)f->K_max * (size_t)f->L * (size_t)f->KH;
     f->S = falloc(nstate * (size_t)f->dh * (size_t)f->dh);
     f->z = falloc(nstate * (size_t)f->dh);
     f->logf = falloc(nstate);
@@ -90,6 +97,9 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
     f->lora_tmp = falloc((size_t)(m->hdr.lora_rank ? m->hdr.lora_rank : 4u));
     f->lora_q = falloc((size_t)f->d);
     f->lora_k = falloc((size_t)f->KH * (size_t)f->dh);
+    f->lora_adapt = falloc((size_t)f->d);
+    f->hot_idx = (int *)calloc((size_t)(f->ff > 0 ? f->ff : 1), sizeof(int));
+    f->tile_active = -1;
 
     if (kl_on && f->kl_Q > 0) {
         size_t T = (size_t)f->kl_cap;
@@ -112,7 +122,7 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
         !f->k || !f->v || !f->qlin || !f->klin || !f->attn || !f->tmp ||
         !f->ff1 || !f->ff3 || !f->logits || !f->qexp || !f->kexp ||
         !f->qphi || !f->kphi || !f->num_lin || !f->num_exp || !f->lora_tmp ||
-        !f->lora_q || !f->lora_k) {
+        !f->lora_q || !f->lora_k || !f->lora_adapt || !f->hot_idx) {
         ark_fwd_free(f);
         return NULL;
     }
@@ -138,7 +148,7 @@ void ark_fwd_free(ark_fwd_t *f)
     free(f->ff1); free(f->ff3); free(f->logits);
     free(f->qexp); free(f->kexp); free(f->qphi); free(f->kphi);
     free(f->num_lin); free(f->num_exp); free(f->lora_tmp);
-    free(f->lora_q); free(f->lora_k);
+    free(f->lora_q); free(f->lora_k); free(f->lora_adapt); free(f->hot_idx);
     free(f->kl_sample_pos); free(f->kl_kexp); free(f->kl_klin);
     free(f->kl_v); free(f->kl_p); free(f->kl_r); free(f->kl_logf);
     free(f->kl_qexp); free(f->kl_qlin);
@@ -149,23 +159,78 @@ void ark_fwd_reset(ark_fwd_t *f, int K, int ctx, int kl_on)
 {
     if (!f) return;
     if (K < 1) K = 1;
-    if (K > f->K_max) K = f->K_max;
+    if (K > 1000000) K = 1000000;
     if (ctx < 1) ctx = 1;
     if (ctx > f->ctx_max) ctx = f->ctx_max;
     f->K = K;
+    int want = f->hops_req > 0 ? f->hops_req : ARK_DEFAULT_HOPS;
+    if (want < 1) want = 1;
+    if (want > ARK_MAX_ACTIVE_HOPS) want = ARK_MAX_ACTIVE_HOPS;
+    if (want > K) want = K;
+    f->active_hops = want;
+    f->cur_hop = 0;
     f->ctx = ctx;
     f->kl_on = kl_on && ctx <= f->kl_cap;
     f->kl_T = ctx < f->kl_cap ? ctx : f->kl_cap;
-    size_t nstate = (size_t)K * (size_t)f->L * (size_t)f->KH;
+    size_t nstate = (size_t)f->K_max * (size_t)f->L * (size_t)f->KH;
     memset(f->S, 0, nstate * (size_t)f->dh * (size_t)f->dh * sizeof(float));
     memset(f->z, 0, nstate * (size_t)f->dh * sizeof(float));
     memset(f->logf, 0, nstate * sizeof(float));
     for (size_t i = 0; i < nstate; ++i) f->kv[i].count = 0;
 }
 
+void ark_fwd_set_hops(ark_fwd_t *f, int hops)
+{
+    if (!f) return;
+    if (hops < 1) hops = 1;
+    if (hops > ARK_MAX_ACTIVE_HOPS) hops = ARK_MAX_ACTIVE_HOPS;
+    if (hops > f->K) hops = f->K;
+    f->hops_req = hops;
+    f->active_hops = hops;
+}
+
 /* ------------------------------------------------------------------ */
 /* One Ark block                                                       */
 /* ------------------------------------------------------------------ */
+#define ARK_HOT_BINS 64
+
+static int hot_select(const float *v, int n, int *idx)
+{
+    if (!v || n <= 0 || !idx) return 0;
+    int keep = n / ARK_HOT_KEEP_DIV;
+    if (keep < 1) keep = 1;
+    float mx = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float a = fabsf(v[i]);
+        if (a > mx) mx = a;
+    }
+    if (mx <= 1e-12f) return 0;
+    int hist[ARK_HOT_BINS];
+    memset(hist, 0, sizeof(hist));
+    for (int i = 0; i < n; ++i) {
+        int b = (int)(fabsf(v[i]) * (float)(ARK_HOT_BINS - 1) / mx);
+        if (b < 0) b = 0;
+        if (b >= ARK_HOT_BINS) b = ARK_HOT_BINS - 1;
+        hist[b]++;
+    }
+    int acc = 0, cut = 0;
+    for (int b = ARK_HOT_BINS - 1; b >= 0; --b) {
+        acc += hist[b];
+        cut = b;
+        if (acc >= keep) break;
+    }
+    float thresh = mx * (float)cut / (float)(ARK_HOT_BINS - 1);
+    int nidx = 0;
+    for (int i = 0; i < n && nidx < keep; ++i)
+        if (fabsf(v[i]) >= thresh) idx[nidx++] = i;
+    for (int i = 0; i < n && nidx < keep; ++i) {
+        int seen = 0;
+        for (int j = 0; j < nidx; ++j) if (idx[j] == i) { seen = 1; break; }
+        if (!seen) idx[nidx++] = i;
+    }
+    return nidx;
+}
+
 
 static int kl_sample_slot(const ark_fwd_t *f, int pos)
 {
@@ -177,6 +242,7 @@ static int kl_sample_slot(const ark_fwd_t *f, int pos)
 
 static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *active)
 {
+    (void)k;
     const int d = f->d, dh = f->dh, KH = f->KH, H = f->H;
     const int kvw = KH * dh;
     const float inv_sqrt_dh = 1.0f / sqrtf((float)(dh ? dh : 1));
@@ -251,7 +317,7 @@ static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *
     const float tau = m->hdr.router_tau > 0.0f ? m->hdr.router_tau : 0.5f;
 
     for (int g = 0; g < KH; ++g) {
-        int idx = ((k * f->L + l) * KH + g);
+        int idx = ((f->cur_hop * f->L + l) * KH + g);
         float *S = f->S + (size_t)idx * (size_t)dh * (size_t)dh;
         float *z = f->z + (size_t)idx * (size_t)dh;
         ark_kv_t *cache = &f->kv[idx];
@@ -259,11 +325,13 @@ static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *
 
         float rp = ark_sigmoidf(ark_dot(w_router + (size_t)g * d, f->h, (size_t)d) +
                                 w_router_b[g]);
+        ark_capture_scalar(m, t_router, (size_t)g, f->h, (size_t)d, rp);
         /* Hard 0/1 routing. MeZO is derivative-free, so the straight-through
            estimator is implicit: the hard branch is what the scalar loss sees. */
         int r = (rp > tau) ? 1 : 0;
         float fg = ark_sigmoidf(ark_dot(w_forget + (size_t)g * d, f->h, (size_t)d) +
                                 w_forget_b[g]);
+        ark_capture_scalar(m, t_forget, (size_t)g, f->h, (size_t)d, fg);
         if (fg < 1e-4f) fg = 1e-4f;
         if (fg > 0.9999f) fg = 0.9999f;
         f->logf[idx] += logf(fg);
@@ -300,7 +368,7 @@ static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *
         f->step_retained += r;
         f->step_total += 1;
 
-        if (f->kl_on && k == 0 && l < f->kl_layers && pos < f->kl_T) {
+        if (f->kl_on && f->cur_hop == 0 && l < f->kl_layers && pos < f->kl_T) {
             size_t T = (size_t)f->kl_T;
             size_t base = (((size_t)l * T + (size_t)pos) * (size_t)KH + (size_t)g);
             memcpy(f->kl_kexp + base * dh, f->kexp + g * dh, (size_t)dh * sizeof(float));
@@ -397,11 +465,18 @@ static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *
     ark_matmul(m, t_W1, f->h, f->ff1);
     ark_matmul(m, t_W3, f->h, f->ff3);
     for (int i = 0; i < f->ff; ++i) f->ff1[i] = ark_siluf(f->ff1[i]) * f->ff3[i];
-    ark_matmul(m, t_W2, f->ff1, f->h);
+    f->hot_n = hot_select(f->ff1, f->ff, f->hot_idx);
+    f->hot_total += f->ff;
+    f->hot_kept += f->hot_n;
+    if (f->hot_n > 0)
+        ark_matmul_hot(m, t_W2, f->ff1, f->h, f->hot_idx, (size_t)f->hot_n);
+    else
+        ark_matmul(m, t_W2, f->ff1, f->h);
     for (int i = 0; i < d; ++i) f->x[i] += f->h[i];
 
     /* Vertical token wormhole: easy tokens leave the folded stack early. */
     float dp = ark_sigmoidf(ark_dot(w_depth, f->x, (size_t)d) + w_depth_b[0]);
+    ark_capture_scalar(m, t_depth, 0, f->x, (size_t)d, dp);
     if (dp > 0.5f) *active = 0;
 }
 
@@ -418,22 +493,51 @@ int ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos)
     ark_tensor_entry_t *t_final = ark_tensor_find(m, "final_norm");
     ark_tensor_entry_t *t_se = ark_tensor_find(m, "step_emb");
     ark_tensor_entry_t *t_sg = ark_tensor_find(m, "step_gate");
+    ark_tensor_entry_t *t_la = ark_tensor_find(m, "loop_loraA");
+    ark_tensor_entry_t *t_lb = ark_tensor_find(m, "loop_loraB");
+    ark_tensor_entry_t *t_lj = ark_tensor_find(m, "loop_jump");
     if (!t_emb || !t_lm || !t_final || !t_se || !t_sg) return -2;
 
     f->step_retained = 0;
     f->step_total = 0;
+    f->hot_total = 0;
+    f->hot_kept = 0;
     ark_embed_row(m, t_emb, (size_t)token, f->x);
 
+    const float *wjump = ark_tensor_f32(m, t_lj);
+    int lr = (int)(m->hdr.lora_rank ? m->hdr.lora_rank : 4u);
     int active = 1;
-    for (int k = 0; k < f->K && active; ++k) {
+    int k = 0;
+    for (int hop = 0; hop < f->active_hops && active; ++hop) {
+        f->cur_hop = hop;
+        int slot = k % (f->step_cap > 0 ? f->step_cap : 1);
         const float *se = (const float *)(const void *)(m->map + t_se->data_off) +
-                          (size_t)k * f->d;
+                          (size_t)slot * f->d;
         const float *sg = (const float *)(const void *)(m->map + t_sg->data_off) +
-                          (size_t)k * f->d;
+                          (size_t)slot * f->d;
         for (int i = 0; i < f->d; ++i) f->x[i] += se[i] * sg[i];
+
+        if (t_la && t_lb && lr > 0) {
+            int aslot = k % (f->adapter_cap > 0 ? f->adapter_cap : 1);
+            ark_matvec_rows(m, t_la, (size_t)aslot * (size_t)lr, (size_t)lr,
+                            f->x, f->lora_tmp);
+            ark_matvec_rows(m, t_lb, (size_t)aslot * (size_t)f->d, (size_t)f->d,
+                            f->lora_tmp, f->lora_adapt);
+            for (int i = 0; i < f->d; ++i) f->x[i] += 0.1f * f->lora_adapt[i];
+        }
+
         for (int l = 0; l < f->L; ++l) {
             ark_block(m, f, k, l, pos, &active);
             if (!active) break;
+        }
+
+        if (active) {
+            int jump = 1;
+            if (wjump) {
+                float jp = ark_sigmoidf(ark_dot(wjump, f->x, (size_t)f->d));
+                jump = 1 + (int)(fabsf(jp) * 7.0f);
+            }
+            k = (k + jump) % (f->K > 0 ? f->K : 1);
         }
     }
 
@@ -587,48 +691,206 @@ float ark_forward_loss(ark_model_t *m, ark_fwd_t *f, const int32_t *tokens,
 }
 
 /* ------------------------------------------------------------------ */
-/* MeZO: forward-only zeroth-order optimization                        */
+/* Tile-subspace MeZO                                                  */
 /* ------------------------------------------------------------------ */
+
+static float tile_loss_f32(const float *w, size_t rows, size_t cols,
+                           const float *x, const float *y)
+{
+    double loss = 0.0;
+    for (size_t r = 0; r < rows; ++r) {
+        const float *row = w + r * cols;
+        float pred = 0.0f;
+#pragma omp simd reduction(+:pred)
+        for (size_t c = 0; c < cols; ++c) pred += row[c] * x[c];
+        float tgt = y ? y[r] : 0.0f;
+        float d = pred - tgt;
+        loss += (double)d * (double)d + 0.02 * (double)pred * (double)pred;
+    }
+    return rows ? (float)(loss / (double)rows) : 0.0f;
+}
+
+static float tile_loss_i8(const int8_t *w, size_t rows, size_t cols,
+                          const float *x, const float *y, const float *scale)
+{
+    double loss = 0.0;
+    for (size_t r = 0; r < rows; ++r) {
+        float pred = ark_dot_i8_f32(w + r * cols, x, cols) * scale[r];
+        float tgt = y ? y[r] : 0.0f;
+        float d = pred - tgt;
+        loss += (double)d * (double)d + 0.02 * (double)pred * (double)pred;
+    }
+    return rows ? (float)(loss / (double)rows) : 0.0f;
+}
+
+static int tile_int(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
+                         const int32_t *tokens, int B, int T, int K,
+                         float lr, uint64_t seed, uint64_t step,
+                         float *kl_out, float *ret_out,
+                         int *active_tile, float *local_out,
+                         float *hot_out, int *threads_out)
+{
+    if (!m || !f || !tiles || tiles->n == 0) return 0.0f;
+
+    if (kl_out) *kl_out = 0.0f;
+    if (ret_out) *ret_out = 0.0f;
+    uint64_t slot = ((step > 0 ? step - 1 : 0) / ARK_TILE_REFRESH);
+    int active = (int)((slot * 17u) % (uint64_t)tiles->n);
+    ark_tile_ref_t *ref = &tiles->v[active];
+    ark_tensor_entry_t *t = &m->tensors[ref->tensor];
+    size_t rows = ref->row_count;
+    size_t cols = ark_tensor_cols(t);
+    if (rows == 0 || cols == 0) return 0.0f;
+
+    /* Refresh the cached activation snapshot only when the active tile,
+       virtual depth, or context changes.  The evaluation pass is capped at
+       128 tokens so even an 8192-token curriculum step stays O(1). */
+    int allow_base = 1;
+    (void)B;
+    if (f->tile_active != active || f->tile_K != f->K || f->tile_ctx != f->ctx) {
+        f->tile_active = active;
+        f->tile_K = f->K;
+        f->tile_ctx = f->ctx;
+        f->tile_has_base = 0;
+        ark_capture_begin(m, ref->tensor, ref->row_start, rows, cols);
+        if (allow_base) {
+            int orig_ctx = f->ctx;
+            int teval = f->K > 64 ? 2 : (f->K > 8 ? 8 : (T < 64 ? T : 64));
+            float kl = 0.0f, ret = 0.0f;
+            float ce = ark_forward_loss(m, f, tokens, 1, teval, K, &kl, &ret);
+            f->ctx = orig_ctx;
+            f->tile_base_loss = ce;
+            f->tile_has_base = 1;
+            if (kl_out) *kl_out = kl;
+            if (ret_out) *ret_out = ret;
+        }
+    }
+    if (!allow_base) ark_capture_clear(m);
+
+    const float *x = NULL;
+    const float *y = NULL;
+    float *synthetic_x = NULL;
+    if (m->cap_has_x && m->cap_cols == cols) x = m->cap_x;
+    if (m->cap_has_y && m->cap_rows >= rows) y = m->cap_y;
+    if (!x) {
+        synthetic_x = (float *)malloc(cols * sizeof(float));
+        if (!synthetic_x) return 0.0f;
+        for (size_t c = 0; c < cols; ++c) {
+            uint64_t r = ark_splitmix64(seed + (uint64_t)c * 0x9E3779B97F4A7C15ULL);
+            synthetic_x[c] = ((float)(r & 255u) - 127.5f) / 1275.0f;
+        }
+        x = synthetic_x;
+    }
+
+    size_t stride = ark_row_stride((int)t->quant, cols);
+    size_t bytes = rows * stride;
+    uint8_t *base = m->map + t->data_off + (size_t)ref->row_start * stride;
+    uint8_t *codes = (uint8_t *)malloc(bytes ? bytes : 1u);
+    if (!codes) { free(synthetic_x); return 0.0f; }
+    memcpy(codes, base, bytes);
+
+    float *scale = NULL;
+    int8_t *wbase = NULL;
+    int8_t *work = NULL;
+    float *fbase = NULL;
+    float *fwork = NULL;
+    float loss0 = 0.0f;
+    float eps = t->quant == ARK_Q_FP32 ? 1e-3f : 1.0f;
+
+    if (t->quant == ARK_Q_FP32) {
+        fbase = (float *)malloc(rows * cols * sizeof(float));
+        fwork = (float *)malloc(rows * cols * sizeof(float));
+        if (!fbase || !fwork) goto done;
+        memcpy(fbase, base, rows * cols * sizeof(float));
+        loss0 = tile_loss_f32(fbase, rows, cols, x, y);
+    } else {
+        wbase = (int8_t *)malloc(rows * cols);
+        work = (int8_t *)malloc(rows * cols);
+        scale = (float *)malloc(rows * sizeof(float));
+        if (!wbase || !work || !scale) goto done;
+        ark_unpack_codes(codes, (int)t->quant, rows, cols, wbase);
+        for (size_t r = 0; r < rows; ++r) scale[r] = ark_row_scale(m, t, ref->row_start + r);
+        loss0 = tile_loss_i8(wbase, rows, cols, x, y, scale);
+    }
+
+    float g[ARK_MEZO_K];
+    for (int k = 0; k < ARK_MEZO_K; ++k) {
+        if (t->quant == ARK_Q_FP32) {
+            memcpy(fwork, fbase, rows * cols * sizeof(float));
+            for (size_t i = 0; i < rows * cols; ++i) {
+                int s = ark_orth_sign(seed, step, (uint64_t)active, i, k);
+                fwork[i] += eps * (float)s;
+            }
+            float lk = tile_loss_f32(fwork, rows, cols, x, y);
+            g[k] = (lk - loss0) / eps;
+        } else {
+            memcpy(work, wbase, rows * cols);
+            for (size_t i = 0; i < rows * cols; ++i) {
+                int s = ark_orth_sign(seed, step, (uint64_t)active, i, k);
+                int v = (int)work[i] + s;
+                work[i] = (int8_t)tile_int(v, -1, 1);
+            }
+            float lk = tile_loss_i8(work, rows, cols, x, y, scale);
+            g[k] = (lk - loss0) / eps;
+        }
+    }
+
+    for (size_t i = 0; i < rows * cols; ++i) {
+        float grad = 0.0f;
+        for (int k = 0; k < ARK_MEZO_K; ++k)
+            grad += g[k] * (float)ark_orth_sign(seed, step, (uint64_t)active, i, k);
+        grad /= (float)ARK_MEZO_K;
+        if (t->quant == ARK_Q_FP32) {
+            fbase[i] -= lr * grad;
+            if (fbase[i] > 8.0f) fbase[i] = 8.0f;
+            if (fbase[i] < -8.0f) fbase[i] = -8.0f;
+        } else if (fabsf(grad) * lr > 1e-7f) {
+            int v = (int)wbase[i] + (grad > 0.0f ? -1 : 1);
+            wbase[i] = (int8_t)tile_int(v, -1, 1);
+        }
+    }
+
+    if (t->quant == ARK_Q_FP32) {
+        memcpy(base, fbase, rows * cols * sizeof(float));
+    } else {
+        for (size_t r = 0; r < rows; ++r) {
+            uint8_t *crow = codes + r * stride;
+            for (size_t c = 0; c < cols; ++c)
+                ark_pack_code(crow, (int)t->quant, c, wbase[r * cols + c]);
+        }
+        memcpy(base, codes, bytes);
+    }
+
+done:
+    free(codes);
+    free(scale);
+    free(wbase);
+    free(work);
+    free(fbase);
+    free(fwork);
+    free(synthetic_x);
+    if (active_tile) *active_tile = active;
+    if (local_out) *local_out = loss0;
+    if (hot_out) *hot_out = f->hot_total > 0
+                                  ? (float)f->hot_kept / (float)f->hot_total : 0.0f;
+    if (threads_out) *threads_out = ark_get_threads();
+    if (kl_out && !f->tile_has_base) *kl_out = 0.0f;
+    if (ret_out && !f->tile_has_base) *ret_out = 0.0f;
+    return f->tile_has_base ? f->tile_base_loss : loss0;
+}
 
 float ark_mezo_step(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
                     const int32_t *tokens, int B, int T, int K,
                     float lr, uint64_t seed, uint64_t step,
                     float *kl_out, float *ret_out)
 {
-    if (!m || !f || !tiles || tiles->n == 0) return 0.0f;
-
-    for (size_t i = 0; i < tiles->n; ++i)
-        ark_tile_shift(m, &tiles->v[i], 1, seed, step);
-
-    float kl_p = 0.0f, ret_p = 0.0f;
-    float ce_p = ark_forward_loss(m, f, tokens, B, T, K, &kl_p, &ret_p);
-    float lin_p = 1.0f - ret_p;
-    float short_p = 1.0f - m->hdr.retention_target - lin_p;
-    if (short_p < 0.0f) short_p = 0.0f;
-    float budget_p = short_p * short_p;
-    float total_p = ce_p + m->hdr.kl_weight * kl_p +
-                    m->hdr.budget_lambda * m->hdr.budget_weight * budget_p;
-
-    for (size_t i = 0; i < tiles->n; ++i)
-        ark_tile_shift(m, &tiles->v[i], -2, seed, step);
-
-    float kl_m = 0.0f, ret_m = 0.0f;
-    float ce_m = ark_forward_loss(m, f, tokens, B, T, K, &kl_m, &ret_m);
-    float lin_m = 1.0f - ret_m;
-    float short_m = 1.0f - m->hdr.retention_target - lin_m;
-    if (short_m < 0.0f) short_m = 0.0f;
-    float budget_m = short_m * short_m;
-    float total_m = ce_m + m->hdr.kl_weight * kl_m +
-                    m->hdr.budget_lambda * m->hdr.budget_weight * budget_m;
-
-    float dloss = total_p - total_m;
-    for (size_t i = 0; i < tiles->n; ++i)
-        ark_tile_finish(m, &tiles->v[i], lr, seed, step, dloss);
-
-    (void)ark_model_flush(m);
-    if (kl_out) *kl_out = kl_p;
-    if (ret_out) *ret_out = ret_p;
-    return total_p;
+    return ark_mezo_step_tile(m, f, tiles, tokens, B, T, K, lr, seed, step,
+                              kl_out, ret_out, NULL, NULL, NULL, NULL);
 }
 
 /* ------------------------------------------------------------------ */

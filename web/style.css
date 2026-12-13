@@ -821,3 +821,9 @@ a { color: inherit; }
 }
 .modal .scope-grid { max-height: 360px; overflow-y: auto; padding-right: 4px; }
 .scopes-card .scope-grid { max-height: 520px; overflow-y: auto; padding-right: 4px; }
+
+.compact-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; }
+.compact-grid .field { margin: 0; }
+@media (max-width: 520px) {
+  .compact-grid { grid-template-columns: 1fr; }
+}

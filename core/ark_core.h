@@ -14,12 +14,20 @@
 #include <string.h>
 #include <math.h>
 
-#define ARK_VERSION "1.0.0"
+#define ARK_VERSION "1.4.0"
 #define ARK_MAGIC "ARKMDL01"
-#define ARK_MAX_TENSORS 512
+#define ARK_MAX_TENSORS 2048
 #define ARK_NAME_LEN 32
 #define ARK_MAX_DIMS 4
 #define ARK_TILE_BYTES (2u * 1024u * 1024u)
+#define ARK_MEZO_K 4
+#define ARK_TILE_REFRESH 1
+#define ARK_HOT_KEEP_DIV 10
+#define ARK_MAX_THREADS 256
+#define ARK_DEFAULT_HOPS 16
+#define ARK_FAST_HOPS 8
+#define ARK_DEEP_HOPS 32
+#define ARK_MAX_ACTIVE_HOPS 32
 #define ARK_FLAG_FP32_IO 1u
 #define ARK_FLAG_FP32_ALL 2u
 
@@ -90,6 +98,16 @@ typedef struct {
     char                 path[512];
     int8_t              *mm_buf[2];   /* reusable unpack buffers for streaming matmul */
     size_t               mm_cap;
+
+    /* One-tile activation capture used by tile-subspace MeZO. */
+    int                  cap_tensor;
+    size_t               cap_row0;
+    size_t               cap_rows;
+    size_t               cap_cols;
+    float               *cap_x;
+    float               *cap_y;
+    int                  cap_has_x;
+    int                  cap_has_y;
 } ark_model_t;
 
 /* Ping-pong tile streamer. */
@@ -157,8 +175,28 @@ void   ark_embed_row(const ark_model_t *m, const ark_tensor_entry_t *t,
                      size_t row, float *out);
 
 void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y);
+void ark_matmul_hot(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y,
+                    const int *idx, size_t nidx);
+void ark_matvec_rows(ark_model_t *m, ark_tensor_entry_t *t, size_t row0, size_t nrows,
+                     const float *x, float *y);
 void ark_matmul_f32(const float *w, const float *x, float *y, size_t rows, size_t cols);
 void ark_matmul_f32_nt(const float *w, const float *x, float *y, size_t rows, size_t cols);
+float ark_dot_i8_f32(const int8_t *w, const float *x, size_t n);
+float ark_dot_i8_f32_idx(const int8_t *w, const float *x, const int *idx, size_t nidx);
+void ark_unpack_codes(const uint8_t *codes, int quant, size_t rows, size_t cols,
+                      int8_t *out);
+void ark_set_threads(int n);
+int  ark_get_threads(void);
+int  ark_default_threads(void);
+void ark_capture_begin(ark_model_t *m, int tensor, size_t row0, size_t rows,
+                       size_t cols);
+void ark_capture_clear(ark_model_t *m);
+void ark_capture_rows(ark_model_t *m, const ark_tensor_entry_t *t, size_t row0,
+                      size_t nrows, const float *x, const float *y);
+void ark_capture_scalar(ark_model_t *m, const ark_tensor_entry_t *t, size_t row,
+                        const float *x, size_t n, float y);
+int  ark_capture_ready(const ark_model_t *m);
+int  ark_orth_sign(uint64_t seed, uint64_t step, uint64_t tile, uint64_t elem, int k);
 void ark_rmsnorm(const float *x, const float *w, float *y, size_t d);
 float ark_dot(const float *a, const float *b, size_t n);
 float ark_sigmoidf(float x);
@@ -183,6 +221,7 @@ typedef struct {
 
 typedef struct {
     int      K, K_max, L, KH, H, dh, d, ff, vocab, ctx, ctx_max;
+    int      active_hops, hops_req, cur_hop, adapter_cap, step_cap;
     float   *S;      /* [K*L*KH*dh*dh] */
     float   *z;      /* [K*L*KH*dh]    */
     float   *logf;   /* [K*L*KH]       */
@@ -192,6 +231,18 @@ typedef struct {
     float   *attn, *tmp, *ff1, *ff3, *logits;
     float   *qexp, *kexp, *qphi, *kphi, *num_lin, *num_exp;
     float   *lora_tmp, *lora_q, *lora_k;
+    float   *lora_adapt;
+    int     *hot_idx;
+    int      hot_n;
+    int      hot_total;
+    int      hot_kept;
+
+    /* Tile-subspace MeZO cache state. */
+    int      tile_active;
+    int      tile_K;
+    int      tile_ctx;
+    float    tile_base_loss;
+    int      tile_has_base;
 
     int      step_retained;
     int      step_total;
@@ -218,6 +269,7 @@ typedef struct {
 ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on);
 void       ark_fwd_free(ark_fwd_t *f);
 void       ark_fwd_reset(ark_fwd_t *f, int K, int ctx, int kl_on);
+void       ark_fwd_set_hops(ark_fwd_t *f, int hops);
 int        ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos);
 float      ark_forward_loss(ark_model_t *m, ark_fwd_t *f, const int32_t *tokens,
                             int B, int T, int K, float *kl_out, float *ret_out);
@@ -230,6 +282,12 @@ float      ark_mezo_step(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
                          const int32_t *tokens, int B, int T, int K,
                          float lr, uint64_t seed, uint64_t step,
                          float *kl_out, float *ret_out);
+float      ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
+                              const int32_t *tokens, int B, int T, int K,
+                              float lr, uint64_t seed, uint64_t step,
+                              float *kl_out, float *ret_out,
+                              int *active_tile, float *local_out,
+                              float *hot_out, int *threads_out);
 
 /* ---- main.c ---------------------------------------------------------- */
 int ark_cmd_create(int argc, char **argv);

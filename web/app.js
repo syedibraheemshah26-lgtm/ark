@@ -66,14 +66,14 @@
     const m = s.match(/^([0-9]*\.?[0-9]+)\s*([kmbt]?)$/);
     if (!m) return 500_000_000;
     const mult = { "": 1, k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[m[2]];
-    return Math.max(500_000, Math.min(20_000_000_000, Math.round(parseFloat(m[1]) * mult)));
+    return Math.max(500_000, Math.min(1_000_000_000_000, Math.round(parseFloat(m[1]) * mult)));
   }
   function sliderToParams(v) {
-    const min = Math.log10(1e6), max = Math.log10(2e10);
+    const min = Math.log10(1e6), max = Math.log10(1e12);
     return Math.round(10 ** (min + (max - min) * (Number(v) / 1000)));
   }
   function paramsToSlider(n) {
-    const min = Math.log10(1e6), max = Math.log10(2e10);
+    const min = Math.log10(1e6), max = Math.log10(1e12);
     return Math.round(1000 * ((Math.log10(Math.max(1e6, n)) - min) / (max - min)));
   }
 
@@ -593,7 +593,7 @@
   function renderStatusStrip(m) {
     const scopes = (m.scopes || []).map(scopeLabel).join(" + ") || "none";
     const ram = m.last_ram_mb ? `${Number(m.last_ram_mb).toFixed(1)} MB` : (m.ram_estimate_mb ? `~${m.ram_estimate_mb} MB` : "—");
-    $("#statusStrip").innerHTML = `Target: <b>${esc(m.target_label || fmtNum(m.virtual_params))}</b> &nbsp;•&nbsp; Learning: <b>${esc(scopes)}</b> &nbsp;•&nbsp; Depth: <b>${m.loops_max || 1}× folded</b> &nbsp;•&nbsp; RAM: <b>${esc(ram)}</b>`;
+    $("#statusStrip").innerHTML = `Target: <b>${esc(m.target_label || fmtNum(m.virtual_params))}</b> &nbsp;•&nbsp; Learning: <b>${esc(scopes)}</b> &nbsp;•&nbsp; Depth: <b>${m.loops_max || 1}× folded</b> &nbsp;•&nbsp; Hops: <b>${m.active_hops || 16}</b> &nbsp;•&nbsp; RAM: <b>${esc(ram)}</b>`;
   }
 
   function renderScopeProgress(m) {
@@ -762,7 +762,7 @@
   function closeNew() { $("#newModal").hidden = true; }
 
   function setNewTarget(n) {
-    S.newTarget = clamp(parseSize(n), 500_000, 20_000_000_000);
+    S.newTarget = clamp(parseSize(n), 500_000, 1_000_000_000_000);
     $("#sizeInput").value = fmtNum(S.newTarget);
     $("#sizeSlider").value = paramsToSlider(S.newTarget);
     $$("#sizeChips .chip").forEach((b) => b.classList.toggle("active", Number(b.dataset.params) === S.newTarget));
@@ -822,6 +822,8 @@
         body: JSON.stringify({
           name, target_params: S.newTarget, scopes, text, online,
           vocab: S.newTarget <= 2_000_000 ? 256 : 2048,
+          threads: +$("#newThreads").value || 4,
+          hops: +$("#newHops").value || 16,
         }),
       });
       await refreshModels();
@@ -951,6 +953,7 @@
     $("#xRetained").textContent = `${kept} / ${kept + folded}`;
     $("#xFolded").textContent = `${folded}`;
     $("#xLoops").textContent = `${res.loops || 1}×`;
+    $("#xHops").textContent = `${res.active_hops || 1}`;
     $("#xRam").textContent = `${(Number(res.ram_mb) || 0).toFixed(1)} MB`;
     $("#xrayNote").textContent = `${kept} of ${kept + folded} prompt tokens kept at least one layer-group in the exact KV cache (${fmtPct(res.retention)} of all token-layer routes). The rest were folded into the recurrent state.`;
   }
@@ -1096,6 +1099,10 @@
     m.cur_loops = ev.loops || 1;
     m.cur_ctx = ev.ctx;
     m.last_ram_mb = Number(ev.ram_mb) || 0;
+    m.active_hops = ev.hops || m.active_hops;
+    m.threads = ev.threads || m.threads;
+    m.active_tile = ev.tile ?? m.active_tile;
+    m.hot_pct = ev.hot_pct ?? m.hot_pct;
     if (ev.scout) { m.scout = ev.scout; S.scout = ev.scout; }
     m.status = "training";
     const scopeSteps = m.scope_steps || (m.scope_steps = {});
@@ -1137,6 +1144,9 @@
     const ratio = frac > 0.0001 ? (1 - frac) / frac : 99;
     $("#compression").textContent = `1 : ${ratio.toFixed(ratio > 10 ? 0 : 1)}`;
     $("#ctxVal").textContent = `${ev.ctx || 0} tok`;
+    $("#hopsVal").textContent = `${ev.hops || m.active_hops || 1} active`;
+    $("#tileVal").textContent = `tile ${ev.tile ?? "—"} · K${ev.mezo_k || 4}`;
+    $("#threadsVal").textContent = `${ev.threads || m.threads || 1} threads`;
     $$("#telemetryLadder span").forEach((s) => s.classList.toggle("active", +s.dataset.k === Number(ev.loops || 1)));
 
     appendLog(`step ${ev.step} · loss ${(Number(ev.loss) || 0).toFixed(4)} · ${(Number(ev.tok_s) || 0).toFixed(0)} tok/s · ${(Number(ev.ram_mb) || 0).toFixed(1)} MB · keep ${fmtPct(ev.retention)}`);

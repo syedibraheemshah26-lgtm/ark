@@ -285,6 +285,76 @@ def main() -> int:
         assert any(m["id"] == mid for m in zoo["models"])
         print("✓ model appears in zoo")
 
+        # O(1) scaling: a 1 T virtual target must fit the same RAM/disk envelope.
+        scaling = jreq(base + "/api/estimate?target=1T")
+        assert scaling["loops"] >= 4096, scaling
+        assert scaling["virtual_params"] >= 900_000_000_000, scaling
+        assert scaling["disk_bytes"] < 80 * 1024 * 1024, scaling
+        assert scaling["ram_mb"] < 150, scaling
+        print(f"✓ 1T virtual target stays O(1): {scaling['loops']} folds · "
+              f"{scaling['disk_bytes']/1024/1024:.0f} MB disk · "
+              f"~{scaling['ram_mb']:.0f} MB RAM")
+
+        trillion = jreq(base + "/api/models/create", "POST", {
+            "name": "1T O(1) Probe",
+            "target_params": "1T",
+            "text": (ROOT / "data" / "starter_corpus.txt").read_text(encoding="utf-8"),
+            "vocab": 2048,
+            "threads": 4,
+            "hops": 16,
+        })
+        assert trillion["loops_max"] >= 4096, trillion
+        assert trillion["virtual_params"] >= 900_000_000_000, trillion
+        assert trillion["disk_bytes"] < 80 * 1024 * 1024, trillion
+        jreq(base + "/api/train/start", "POST", {
+            "id": trillion["id"], "mode": "continuous", "steps": 1, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02, "stage_steps": 100,
+            "threads": 4, "hops": 16,
+        })
+        trillion_done = wait_status(base, trillion["id"], {"completed"})
+        trillion_peak = float(trillion_done.get("peak_ram_mb") or 0)
+        assert trillion_peak < 150, f"1T RAM bound exceeded: {trillion_peak} MB"
+        trillion_chat = jreq(base + "/api/chat", "POST", {
+            "id": trillion["id"], "prompt": "The", "max_tokens": 4, "hops": 16,
+        })
+        assert trillion_chat.get("tokens"), trillion_chat
+        print(f"✓ 1T virtual model created + trained: "
+              f"{trillion['virtual_label']} virtual · "
+              f"{trillion['disk_bytes']/1024/1024:.0f} MB disk · "
+              f"{trillion_peak:.0f} MB peak RAM · chat OK")
+
+        # Exact directive path: create a tiny model from data/starter_corpus.txt,
+        # train 20 steps through the backend, then generate text.
+        starter = (ROOT / "data" / "starter_corpus.txt").read_text(encoding="utf-8")
+        tiny = jreq(base + "/api/models/create", "POST", {
+            "name": "Starter Corpus 20",
+            "target_params": "1M",
+            "text": starter,
+            "vocab": 256,
+            "threads": 4,
+            "hops": 16,
+        })
+        assert tiny["dataset_tokens"] > 100, tiny
+        jreq(base + "/api/train/start", "POST", {
+            "id": tiny["id"], "mode": "continuous", "steps": 20, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02, "stage_steps": 100,
+            "threads": 4, "hops": 16,
+        })
+        tiny_done = wait_status(base, tiny["id"], {"completed"})
+        assert int(tiny_done["steps"]) == 20, tiny_done
+        tloss = float(tiny_done.get("loss") or 0)
+        assert math.isfinite(tloss) and tloss > 0, tiny_done
+        tiny_peak = float(tiny_done.get("peak_ram_mb") or 0)
+        assert tiny_peak < 150, f"starter model RAM bound exceeded: {tiny_peak} MB"
+        tiny_model = Path(home) / "models" / tiny["id"] / "model.arkmodel"
+        assert tiny_model.exists() and tiny_model.stat().st_size == tiny_done["disk_bytes"]
+        tiny_chat = jreq(base + "/api/chat", "POST", {
+            "id": tiny["id"], "prompt": "The", "max_tokens": 8, "hops": 16,
+        })
+        assert isinstance(tiny_chat.get("text"), str) and tiny_chat.get("tokens"), tiny_chat
+        print(f"✓ starter corpus: 20 steps · loss {tloss:.4f} · "
+              f"{tiny_peak:.1f} MB RAM · generated {len(tiny_chat['tokens'])} tokens")
+
         print("\nSMOKE TEST PASS")
         return 0
     except Exception as e:

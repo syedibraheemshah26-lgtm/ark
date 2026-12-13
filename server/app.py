@@ -8,6 +8,7 @@ manages .arkmodel files, streams training telemetry, and serves the dashboard.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -32,7 +33,7 @@ import datasets as ds  # noqa: E402
 import sizing  # noqa: E402
 import tokenizer as tokmod  # noqa: E402
 
-VERSION = "1.2.0"
+VERSION = "1.4.0"
 CORE = ROOT / "bin" / "arkforge-core"
 WEB = ROOT / "web"
 DEFAULT_HOME = Path(os.environ.get("ARKFORGE_HOME", str(Path.home() / ".arkforge")))
@@ -40,6 +41,9 @@ HOME = DEFAULT_HOME
 MODELS = HOME / "models"
 SCOPE_CACHE = HOME / "scope_cache"
 STARTER = ROOT / "data" / "starter_corpus.txt"
+CPU_MAX = max(1, os.cpu_count() or 1)
+DEFAULT_THREADS = max(1, min(4, CPU_MAX // 2 or 1))
+PASSWORD = ""
 
 PRESETS = {
     "tiny": {
@@ -64,11 +68,11 @@ PRESETS = {
         "lr": 0.02, "curriculum": True, "stage_steps": 80,
     },
     "deep": {
-        "id": "deep", "label": "Deep Folded", "core": "deep",
-        "virtual": "~10B", "disk": "~320 MB", "ram": "<220 MB",
-        "blurb": "20 physical layers folded 8x. Maximum virtual depth, still streamed.",
-        "vocab": 1024, "steps": 400, "ctx": 256, "loops": 1, "batch": 1,
-        "lr": 0.02, "curriculum": True, "stage_steps": 100,
+        "id": "deep", "label": "Hyper-Folded 10B", "core": "deep",
+        "virtual": "~10B", "disk": "~34 MB", "ram": "<80 MB",
+        "blurb": "24 physical layers folded 64x with O(1) loop jumping. Compact ternary brain, huge virtual depth.",
+        "vocab": 1024, "steps": 300, "ctx": 64, "loops": 1, "batch": 1,
+        "lr": 0.02, "curriculum": True, "stage_steps": 80,
     },
 }
 
@@ -228,6 +232,11 @@ class Run:
         meta["steps_s"] = ev.get("steps_s")
         meta["disk_mb_s"] = ev.get("disk_mb_s")
         meta["retention"] = ev.get("retention")
+        meta["active_tile"] = ev.get("tile", meta.get("active_tile"))
+        meta["local_loss"] = ev.get("local_loss")
+        meta["hot_pct"] = ev.get("hot_pct")
+        meta["active_hops"] = ev.get("hops", meta.get("active_hops"))
+        meta["threads"] = ev.get("threads", meta.get("threads"))
         scout_now = ds.scout_status()
         if scout_now.get("active"):
             meta["scout"] = scout_now
@@ -504,11 +513,14 @@ class Manager:
                 tok = self._get_tokenizer(text, vocab_target)
                 quant = shape["quant"]
                 train_defaults = {
-                    "ctx": min(256, int(shape["max_seq"])),
+                    "ctx": min(int(shape.get("start_ctx") or 64), int(shape["max_seq"])),
                     "batch": 1,
                     "lr": 0.0005 if quant == "fp32" else 0.02,
                     "stage_steps": 100,
                     "curriculum": True,
+                    "threads": max(1, min(CPU_MAX, int(payload.get("threads") or DEFAULT_THREADS))),
+                    "hops": max(1, min(sizing.MAX_ACTIVE_HOPS,
+                                       int(payload.get("hops") or shape.get("default_hops") or sizing.DEFAULT_HOPS))),
                 }
             else:
                 preset = PRESETS[preset_id]
@@ -526,6 +538,9 @@ class Manager:
                 train_defaults = {
                     "ctx": preset["ctx"], "batch": preset["batch"], "lr": preset["lr"],
                     "stage_steps": preset["stage_steps"], "curriculum": preset["curriculum"],
+                    "threads": max(1, min(CPU_MAX, int(payload.get("threads") or DEFAULT_THREADS))),
+                    "hops": max(1, min(sizing.MAX_ACTIVE_HOPS,
+                                       int(payload.get("hops") or sizing.DEFAULT_HOPS))),
                 }
 
             model_id = new_model_id(name)
@@ -619,6 +634,15 @@ class Manager:
                     "cur_loops": 1,
                     "cur_ctx": train_defaults["ctx"],
                     "retention_target": info.get("retention_target", 0.1),
+                    "active_hops": int(train_defaults.get("hops") or sizing.DEFAULT_HOPS),
+                    "default_hops": int(train_defaults.get("hops") or sizing.DEFAULT_HOPS),
+                    "max_active_hops": int(info.get("max_active_hops") or sizing.MAX_ACTIVE_HOPS),
+                    "tile_mezo": True,
+                    "mezo_k": int(info.get("mezo_k") or 4),
+                    "tile_refresh": int(info.get("tile_refresh") or 1),
+                    "hot_sparsity": 1.0 / 10.0,
+                    "threads": int(train_defaults.get("threads") or DEFAULT_THREADS),
+                    "cpu_threads": CPU_MAX,
                     "steps": 0,
                     "tokens_trained": 0,
                     "elapsed": 0,
@@ -645,6 +669,40 @@ class Manager:
             except Exception:
                 shutil.rmtree(mdir, ignore_errors=True)
                 raise
+
+    def get_threads(self, model_id: str | None = None) -> dict:
+        meta = self.get_model(model_id) if model_id else None
+        return {
+            "id": model_id or "",
+            "cpu_threads": CPU_MAX,
+            "threads": int((meta or {}).get("threads") or DEFAULT_THREADS),
+            "active_hops": int((meta or {}).get("active_hops") or sizing.DEFAULT_HOPS),
+            "max_active_hops": sizing.MAX_ACTIVE_HOPS,
+            "tile_mezo": True,
+            "mezo_k": 4,
+            "tile_refresh": 1,
+        }
+
+    def set_threads(self, model_id: str | None, payload: dict) -> dict:
+        if not model_id:
+            raise ValueError("model id required")
+        meta = self.get_model(model_id)
+        if not meta:
+            raise ValueError("model not found")
+        threads = max(1, min(CPU_MAX, int(payload.get("threads") or DEFAULT_THREADS)))
+        hops = max(1, min(sizing.MAX_ACTIVE_HOPS,
+                          int(payload.get("hops") or meta.get("active_hops") or sizing.DEFAULT_HOPS)))
+        meta["threads"] = threads
+        meta["active_hops"] = hops
+        atomic_json(MODELS / model_id / "meta.json", meta)
+        try:
+            (MODELS / model_id / "threads.cfg").write_text(str(threads), encoding="utf-8")
+        except OSError:
+            pass
+        BUS.publish({"event": "threads", "id": model_id, "threads": threads,
+                     "active_hops": hops, "cpu_threads": CPU_MAX})
+        return {"id": model_id, "threads": threads, "active_hops": hops,
+                "cpu_threads": CPU_MAX}
 
     def start_training(self, model_id: str, payload: dict) -> dict:
         if not model_id:
@@ -698,6 +756,8 @@ class Manager:
             lr = float(pick("lr", 0.0005))
             stage_steps = int(pick("stage_steps", 100))
             curriculum = bool(pick("curriculum", False))
+            threads = max(1, min(CPU_MAX, int(pick("threads", DEFAULT_THREADS) or DEFAULT_THREADS)))
+            hops = max(1, min(sizing.MAX_ACTIVE_HOPS, int(pick("hops", sizing.DEFAULT_HOPS) or sizing.DEFAULT_HOPS)))
             start_step = int(meta.get("steps") or 0)
 
             for flag in ("pause.flag", "stop.flag"):
@@ -706,6 +766,11 @@ class Manager:
                 except FileNotFoundError:
                     pass
 
+            threads_cfg = MODELS / model_id / "threads.cfg"
+            try:
+                threads_cfg.write_text(str(threads), encoding="utf-8")
+            except OSError:
+                pass
             cmd = [
                 str(CORE), "train",
                 "--model", str(MODELS / model_id / meta.get("model_file", "model.arkmodel")),
@@ -718,6 +783,9 @@ class Manager:
                 "--seed", str(int(time.time() * 1000) % 2147483647),
                 "--stage-steps", str(max(1, stage_steps)),
                 "--start-step", str(start_step),
+                "--threads", str(threads),
+                "--threads-cfg", str(threads_cfg),
+                "--hops", str(hops),
                 "--pause-flag", str(MODELS / model_id / "pause.flag"),
                 "--stop-flag", str(MODELS / model_id / "stop.flag"),
             ]
@@ -733,6 +801,8 @@ class Manager:
             meta["target_loss"] = target_loss
             meta["session_steps"] = steps
             meta["session_start"] = time.time()
+            meta["threads"] = threads
+            meta["active_hops"] = hops
             meta["start_loss"] = meta.get("loss")
             meta["progress_mode"] = mode
             meta["eta_sec"] = None
@@ -951,6 +1021,7 @@ class Manager:
         max_new = max(1, min(512, int(payload.get("max_tokens") or 48)))
         temp = max(0.05, min(2.0, float(payload.get("temperature") or 0.8)))
         top_k = max(1, min(tok.vocab_size, int(payload.get("top_k") or 40)))
+        hops = max(1, min(sizing.MAX_ACTIVE_HOPS, int(payload.get("hops") or meta.get("active_hops") or sizing.DEFAULT_HOPS)))
         cmd = [
             str(CORE), "generate",
             "--model", str(MODELS / model_id / meta.get("model_file", "model.arkmodel")),
@@ -958,6 +1029,7 @@ class Manager:
             "--max-tokens", str(max_new),
             "--temp", str(temp),
             "--top-k", str(top_k),
+            "--hops", str(hops),
             "--seed", str(int(time.time() * 1000) % 2147483647),
             "--trace",
         ]
@@ -971,8 +1043,8 @@ class Manager:
         trace = ev.get("trace") or []
         text = tok.decode(out_tokens)
         pieces = [tok.token_text(i) for i in ids]
-        kept = sum(1 for t in trace if t.get("total") and t.get("retained", 0) / t["total"] >= 0.5)
-        total = len(trace) or 1
+        kept = sum(int(t.get("retained", 0)) for t in trace)
+        total = sum(int(t.get("total", 0)) for t in trace) or 1
         return {
             "id": model_id,
             "prompt": prompt,
@@ -983,6 +1055,7 @@ class Manager:
             "text": text,
             "retention": kept / total,
             "loops": ev.get("loops", meta.get("cur_loops", 1)),
+            "active_hops": ev.get("hops", hops),
             "ram_mb": ev.get("ram_mb", 0),
             "status": meta.get("status"),
         }
@@ -1030,6 +1103,22 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _authorized(self, path: str) -> bool:
+        if not PASSWORD or path == "/api/health":
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            try:
+                raw = base64.b64decode(auth[6:]).decode("utf-8", "replace")
+                _user, _, pw = raw.partition(":")
+                if pw == PASSWORD:
+                    return True
+            except Exception:
+                pass
+        self._send(401, b"authentication required", "text/plain; charset=utf-8",
+                   {"WWW-Authenticate": 'Basic realm="ArkForge"'})
+        return False
+
     def _static(self, rel: str, ctype: str) -> None:
         p = (WEB / rel).resolve()
         if WEB.resolve() not in p.parents and p != WEB.resolve():
@@ -1063,6 +1152,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         u = urllib.parse.urlparse(self.path)
         path = u.path
+        if not self._authorized(path):
+            return
         try:
             if path in ("/", "/index.html"):
                 self._static("index.html", "text/html; charset=utf-8")
@@ -1076,7 +1167,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({
                     "ok": True, "version": VERSION, "core": str(CORE),
                     "core_present": CORE.exists(), "home": str(HOME),
+                    "cpu_threads": CPU_MAX, "threads": DEFAULT_THREADS,
+                    "tile_mezo": True, "mezo_k": 4, "tile_refresh": 1,
+                    "max_active_hops": sizing.MAX_ACTIVE_HOPS,
+                    "max_virtual_params": sizing.MAX_TARGET,
+                    "password": bool(PASSWORD),
                 })
+            elif path == "/api/threads":
+                q = urllib.parse.parse_qs(u.query)
+                model_id = (q.get("id") or q.get("model_id") or [""])[0]
+                self.send_json(MANAGER.get_threads(model_id))
             elif path == "/api/presets":
                 self.send_json({"presets": list(PRESETS.values())})
             elif path == "/api/scopes":
@@ -1197,6 +1297,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         u = urllib.parse.urlparse(self.path)
         path = u.path
+        if not self._authorized(path):
+            return
         payload = self.read_json()
         try:
             if path == "/api/models/create":
@@ -1223,6 +1325,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"scout": ds.start_scout(
                     payload.get("scopes") or [],
                     bool(payload.get("online", True)), SCOPE_CACHE)})
+            elif path == "/api/threads":
+                model_id = payload.get("id") or payload.get("model_id")
+                self.send_json(MANAGER.set_threads(model_id, payload))
             elif path == "/api/train/start":
                 model_id = payload.get("id") or payload.get("model_id")
                 if not model_id:
@@ -1275,6 +1380,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         u = urllib.parse.urlparse(self.path)
         parts = u.path.split("/")
+        if not self._authorized(u.path):
+            return
         try:
             if len(parts) == 4 and parts[1] == "api" and parts[2] == "models":
                 model_id = urllib.parse.unquote(parts[3])
@@ -1346,6 +1453,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--headless", action="store_true", help="do not open a browser")
     ap.add_argument("--no-open", action="store_true", help="do not open a browser")
     ap.add_argument("--home", default=str(DEFAULT_HOME), help="ArkForge data directory")
+    ap.add_argument("--password", default=os.environ.get("ARKFORGE_PASSWORD", ""),
+                    help="optional HTTP Basic password (needed when binding to LAN)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--version", action="store_true")
     args = ap.parse_args(argv)
@@ -1360,7 +1469,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     configure(Path(args.home))
-    global MANAGER
+    global MANAGER, PASSWORD
+    PASSWORD = str(args.password or "")
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not PASSWORD:
+        log("warning: binding to a LAN address without --password exposes the model API")
     MANAGER = Manager()
 
     if not CORE.exists():

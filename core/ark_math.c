@@ -2,6 +2,46 @@
 
 #include <float.h>
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+static int g_threads = 1;
+
+int ark_default_threads(void)
+{
+#if defined(_OPENMP)
+    int n = omp_get_num_procs();
+    return n > 0 ? n : 1;
+#else
+    return 1;
+#endif
+}
+
+void ark_set_threads(int n)
+{
+    if (n < 1) n = 1;
+    if (n > ARK_MAX_THREADS) n = ARK_MAX_THREADS;
+    g_threads = n;
+#if defined(_OPENMP)
+    omp_set_dynamic(0);
+    omp_set_num_threads(n);
+#endif
+}
+
+int ark_get_threads(void)
+{
+    return g_threads;
+}
+
 /* ------------------------------------------------------------------ */
 /* Quantization                                                        */
 /* ------------------------------------------------------------------ */
@@ -138,6 +178,112 @@ void ark_unpack_tile(const ark_model_t *m, const ark_tensor_entry_t *t,
     }
 }
 
+void ark_unpack_codes(const uint8_t *codes, int quant, size_t rows, size_t cols,
+                      int8_t *out)
+{
+    if (!codes || !out) return;
+    size_t stride = ark_row_stride(quant, cols);
+    if (quant == ARK_Q_TERNARY) {
+        ensure_tern_lut();
+        for (size_t r = 0; r < rows; ++r) {
+            const uint8_t *row = codes + r * stride;
+            int8_t *dst = out + r * cols;
+            size_t c = 0;
+            for (; c + 5 <= cols; c += 5) {
+                const uint8_t *lut = g_tern_lut[row[c / 5u]];
+                dst[c] = (int8_t)(lut[0] - 1);
+                dst[c + 1] = (int8_t)(lut[1] - 1);
+                dst[c + 2] = (int8_t)(lut[2] - 1);
+                dst[c + 3] = (int8_t)(lut[3] - 1);
+                dst[c + 4] = (int8_t)(lut[4] - 1);
+            }
+            for (; c < cols; ++c)
+                dst[c] = (int8_t)ark_unpack_code(row, ARK_Q_TERNARY, c);
+        }
+        return;
+    }
+    if (quant == ARK_Q_INT4) {
+        for (size_t r = 0; r < rows; ++r) {
+            const uint8_t *row = codes + r * stride;
+            int8_t *dst = out + r * cols;
+            size_t c = 0;
+            for (; c + 2 <= cols; c += 2) {
+                uint8_t b = row[c / 2u];
+                dst[c] = (int8_t)((b & 0x0Fu) - 8);
+                dst[c + 1] = (int8_t)((b >> 4) - 8);
+            }
+            if (c < cols) dst[c] = (int8_t)((row[c / 2u] & 0x0Fu) - 8);
+        }
+        return;
+    }
+    memcpy(out, codes, rows * cols);
+}
+
+void ark_capture_begin(ark_model_t *m, int tensor, size_t row0, size_t rows,
+                       size_t cols)
+{
+    if (!m) return;
+    free(m->cap_x);
+    free(m->cap_y);
+    m->cap_x = (float *)calloc(cols ? cols : 1u, sizeof(float));
+    m->cap_y = (float *)calloc(rows ? rows : 1u, sizeof(float));
+    m->cap_tensor = tensor;
+    m->cap_row0 = row0;
+    m->cap_rows = rows;
+    m->cap_cols = cols;
+    m->cap_has_x = 0;
+    m->cap_has_y = 0;
+}
+
+void ark_capture_clear(ark_model_t *m)
+{
+    if (!m) return;
+    m->cap_tensor = -1;
+    m->cap_has_x = 0;
+    m->cap_has_y = 0;
+}
+
+void ark_capture_rows(ark_model_t *m, const ark_tensor_entry_t *t, size_t row0,
+                      size_t nrows, const float *x, const float *y)
+{
+    if (!m || !t || m->cap_tensor < 0) return;
+    if (t != &m->tensors[m->cap_tensor]) return;
+    if (m->cap_x && x && !m->cap_has_x) {
+        memcpy(m->cap_x, x, m->cap_cols * sizeof(float));
+        m->cap_has_x = 1;
+    }
+    if (!m->cap_y || !y) return;
+    size_t lo = row0 > m->cap_row0 ? row0 : m->cap_row0;
+    size_t hi = row0 + nrows;
+    size_t cap_hi = m->cap_row0 + m->cap_rows;
+    if (hi > cap_hi) hi = cap_hi;
+    for (size_t r = lo; r < hi; ++r) {
+        m->cap_y[r - m->cap_row0] = y[r - row0];
+        m->cap_has_y = 1;
+    }
+}
+
+void ark_capture_scalar(ark_model_t *m, const ark_tensor_entry_t *t, size_t row,
+                        const float *x, size_t n, float y)
+{
+    if (!m || !t || m->cap_tensor < 0) return;
+    if (t != &m->tensors[m->cap_tensor]) return;
+    if (m->cap_x && x && !m->cap_has_x) {
+        size_t nn = n < m->cap_cols ? n : m->cap_cols;
+        memcpy(m->cap_x, x, nn * sizeof(float));
+        m->cap_has_x = 1;
+    }
+    if (m->cap_y && row >= m->cap_row0 && row < m->cap_row0 + m->cap_rows) {
+        m->cap_y[row - m->cap_row0] = y;
+        m->cap_has_y = 1;
+    }
+}
+
+int ark_capture_ready(const ark_model_t *m)
+{
+    return m && m->cap_has_x && m->cap_has_y;
+}
+
 void ark_embed_row(const ark_model_t *m, const ark_tensor_entry_t *t,
                    size_t row, float *out)
 {
@@ -186,6 +332,63 @@ static void unpack_rows_quant(const ark_model_t *m, const ark_tensor_entry_t *t,
     ark_unpack_tile(m, t, row0, nrows, out);
 }
 
+float ark_dot_i8_f32(const int8_t *w, const float *x, size_t n)
+{
+    if (!w || !x || n == 0) return 0.0f;
+#if defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    size_t c = 0;
+    for (; c + 8 <= n; c += 8) {
+        __m128i bytes = _mm_loadl_epi64((const __m128i *)(const void *)(w + c));
+        __m256i vi = _mm256_cvtepi8_epi32(bytes);
+        __m256 vf = _mm256_cvtepi32_ps(vi);
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(vf, _mm256_loadu_ps(x + c)));
+    }
+    float lanes[8];
+    _mm256_storeu_ps(lanes, acc);
+    float sum = lanes[0] + lanes[1] + lanes[2] + lanes[3] +
+                lanes[4] + lanes[5] + lanes[6] + lanes[7];
+    for (; c < n; ++c) sum += (float)w[c] * x[c];
+    return sum;
+#elif defined(__ARM_NEON)
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    size_t c = 0;
+    for (; c + 8 <= n; c += 8) {
+        int16x8_t w16 = vmovl_s8(vld1_s8(w + c));
+        int32x4_t lo = vmovl_s16(vget_low_s16(w16));
+        int32x4_t hi = vmovl_s16(vget_high_s16(w16));
+        acc = vmlaq_f32(acc, vcvtq_f32_s32(lo), vld1q_f32(x + c));
+        acc = vmlaq_f32(acc, vcvtq_f32_s32(hi), vld1q_f32(x + c + 4));
+    }
+    float32x2_t pair = vadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+    float sum = vget_lane_f32(pair, 0) + vget_lane_f32(pair, 1);
+    for (; c < n; ++c) sum += (float)w[c] * x[c];
+    return sum;
+#else
+    float acc = 0.0f;
+#pragma omp simd reduction(+:acc)
+    for (size_t c = 0; c < n; ++c) acc += (float)w[c] * x[c];
+    return acc;
+#endif
+}
+
+float ark_dot_i8_f32_idx(const int8_t *w, const float *x, const int *idx, size_t nidx)
+{
+    float acc = 0.0f;
+    for (size_t j = 0; j < nidx; ++j) {
+        int c = idx[j];
+        acc += (float)w[c] * x[c];
+    }
+    return acc;
+}
+
+static void capture_matmul_rows(ark_model_t *m, ark_tensor_entry_t *t,
+                                size_t row0, size_t nrows,
+                                const float *x, const float *y)
+{
+    ark_capture_rows(m, t, row0, nrows, x, y);
+}
+
 void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
 {
     size_t rows = ark_tensor_rows(t);
@@ -195,6 +398,7 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
     if (t->quant == ARK_Q_FP32) {
         const float *w = (const float *)(const void *)(m->map + t->data_off);
         ark_matmul_f32(w, x, y, rows, cols);
+        capture_matmul_rows(m, t, 0, rows, x, y);
         ark_madvise_drop((void *)(m->map + t->data_off), t->packed_bytes);
         return;
     }
@@ -222,15 +426,12 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
     if (!buf[0] || !buf[1]) {
         free(buf[0]);
         free(buf[1]);
-        /* Degrade to row-at-a-time without tiling rather than fail. */
         int8_t *one = (int8_t *)malloc(cols);
         if (!one) return;
         for (size_t r = 0; r < rows; ++r) {
             ark_unpack_tile(m, t, r, 1, one);
             float scale = ark_row_scale(m, t, r);
-            double acc = 0.0;
-            for (size_t c = 0; c < cols; ++c) acc += (double)one[c] * (double)x[c];
-            y[r] = (float)(acc * (double)scale);
+            y[r] = ark_dot_i8_f32(one, x, cols) * scale;
         }
         free(one);
         return;
@@ -246,13 +447,13 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
         if (nn > 0) unpack_rows_quant(m, t, next0, nn, buf[front ^ 1]);
 
         int8_t *cur = buf[front];
-        for (size_t r = 0; r < n; ++r) {
-            const int8_t *row = cur + r * cols;
-            float scale = ark_row_scale(m, t, done + r);
-            float acc = 0.0f;
-            for (size_t c = 0; c < cols; ++c) acc += (float)row[c] * x[c];
-            y[done + r] = acc * scale;
+#pragma omp parallel for schedule(static) if(n > 64)
+        for (long long rr = 0; rr < (long long)n; ++rr) {
+            const int8_t *row = cur + (size_t)rr * cols;
+            float scale = ark_row_scale(m, t, done + (size_t)rr);
+            y[done + (size_t)rr] = ark_dot_i8_f32(row, x, cols) * scale;
         }
+        capture_matmul_rows(m, t, done, n, x, y + done);
         ark_madvise_drop((void *)(m->map + t->data_off + done * stride),
                          n * stride);
         front ^= 1;
@@ -266,20 +467,112 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
     }
 }
 
+void ark_matmul_hot(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y,
+                    const int *idx, size_t nidx)
+{
+    if (!idx || nidx == 0) {
+        ark_matmul(m, t, x, y);
+        return;
+    }
+    size_t rows = ark_tensor_rows(t);
+    size_t cols = ark_tensor_cols(t);
+    if (rows == 0 || cols == 0) return;
+
+    if (t->quant == ARK_Q_FP32) {
+        const float *w = (const float *)(const void *)(m->map + t->data_off);
+#pragma omp parallel for schedule(static) if(rows > 64)
+        for (long long rr = 0; rr < (long long)rows; ++rr) {
+            const float *row = w + (size_t)rr * cols;
+            float acc = 0.0f;
+            for (size_t j = 0; j < nidx; ++j) {
+                int c = idx[j];
+                acc += row[c] * x[c];
+            }
+            y[rr] = acc;
+        }
+        capture_matmul_rows(m, t, 0, rows, x, y);
+        ark_madvise_drop((void *)(m->map + t->data_off), t->packed_bytes);
+        return;
+    }
+
+    size_t stride = ark_row_stride((int)t->quant, cols);
+    size_t tile_rows = ARK_TILE_BYTES / (stride ? stride : 1u);
+    if (tile_rows == 0) tile_rows = 1;
+    if (tile_rows > rows) tile_rows = rows;
+
+    size_t need = tile_rows * cols;
+    int8_t *buf = (int8_t *)malloc(need ? need : 1u);
+    if (!buf) {
+        ark_matmul(m, t, x, y);
+        return;
+    }
+    for (size_t done = 0; done < rows; ) {
+        size_t nr = (rows - done < tile_rows) ? rows - done : tile_rows;
+        ark_unpack_tile(m, t, done, nr, buf);
+#pragma omp parallel for schedule(static) if(nr > 64)
+        for (long long rr = 0; rr < (long long)nr; ++rr) {
+            const int8_t *row = buf + (size_t)rr * cols;
+            float scale = ark_row_scale(m, t, done + (size_t)rr);
+            y[done + (size_t)rr] = ark_dot_i8_f32_idx(row, x, idx, nidx) * scale;
+        }
+        capture_matmul_rows(m, t, done, nr, x, y + done);
+        ark_madvise_drop((void *)(m->map + t->data_off + done * stride),
+                         nr * stride);
+        done += nr;
+    }
+    free(buf);
+}
+
+void ark_matvec_rows(ark_model_t *m, ark_tensor_entry_t *t, size_t row0, size_t nrows,
+                     const float *x, float *y)
+{
+    if (!m || !t || nrows == 0) return;
+    size_t cols = ark_tensor_cols(t);
+    size_t rows = ark_tensor_rows(t);
+    if (row0 >= rows) return;
+    if (row0 + nrows > rows) nrows = rows - row0;
+    size_t stride = ark_row_stride((int)t->quant, cols);
+    if (t->quant == ARK_Q_FP32) {
+        const float *w = (const float *)(const void *)(m->map + t->data_off);
+        for (size_t r = 0; r < nrows; ++r) {
+            const float *row = w + (row0 + r) * cols;
+            float acc = 0.0f;
+#pragma omp simd reduction(+:acc)
+            for (size_t c = 0; c < cols; ++c) acc += row[c] * x[c];
+            y[r] = acc;
+        }
+        return;
+    }
+    size_t need = nrows * cols;
+    if (need == 0) need = 1;
+    int8_t *tmp = (int8_t *)malloc(need);
+    if (!tmp) return;
+    ark_unpack_tile(m, t, row0, nrows, tmp);
+    for (size_t r = 0; r < nrows; ++r) {
+        float scale = ark_row_scale(m, t, row0 + r);
+        y[r] = ark_dot_i8_f32(tmp + r * cols, x, cols) * scale;
+    }
+    free(tmp);
+    (void)stride;
+}
+
 void ark_matmul_f32(const float *w, const float *x, float *y, size_t rows, size_t cols)
 {
-    for (size_t r = 0; r < rows; ++r) {
-        const float *row = w + r * cols;
+#pragma omp parallel for schedule(static) if(rows > 64)
+    for (long long rr = 0; rr < (long long)rows; ++rr) {
+        const float *row = w + (size_t)rr * cols;
         float acc = 0.0f;
+#pragma omp simd reduction(+:acc)
         for (size_t c = 0; c < cols; ++c) acc += row[c] * x[c];
-        y[r] = acc;
+        y[rr] = acc;
     }
 }
 
 void ark_matmul_f32_nt(const float *w, const float *x, float *y, size_t rows, size_t cols)
 {
     /* w is [cols, rows] row-major; produce [rows]. */
-    for (size_t r = 0; r < rows; ++r) y[r] = 0.0f;
+#pragma omp parallel for schedule(static) if(rows > 64)
+    for (long long r = 0; r < (long long)rows; ++r) y[r] = 0.0f;
     for (size_t c = 0; c < cols; ++c) {
         float xv = x[c];
         const float *row = w + c * rows;
@@ -302,6 +595,7 @@ void ark_rmsnorm(const float *x, const float *w, float *y, size_t d)
 float ark_dot(const float *a, const float *b, size_t n)
 {
     float acc = 0.0f;
+#pragma omp simd reduction(+:acc)
     for (size_t i = 0; i < n; ++i) acc += a[i] * b[i];
     return acc;
 }
@@ -346,6 +640,19 @@ int ark_sign_at(uint64_t seed, uint64_t step, uint64_t tile, uint64_t elem)
     h ^= ark_splitmix64(tile + 0xD1B54A32D192ED03ULL);
     h ^= ark_splitmix64(elem + 0x94D049BB133111EBULL);
     return (ark_splitmix64(h) & 1ULL) ? 1 : -1;
+}
+
+int ark_orth_sign(uint64_t seed, uint64_t step, uint64_t tile, uint64_t elem, int k)
+{
+    static const int H[ARK_MEZO_K][ARK_MEZO_K] = {
+        { 1,  1,  1,  1},
+        { 1, -1,  1, -1},
+        { 1,  1, -1, -1},
+        { 1, -1, -1,  1}
+    };
+    if (k < 0 || k >= ARK_MEZO_K) k = 0;
+    int base = ark_sign_at(seed, step, tile, elem / ARK_MEZO_K);
+    return base * H[k][elem % ARK_MEZO_K];
 }
 
 int ark_z_at(uint64_t seed, uint64_t step, uint64_t tile, uint64_t elem, int sparse)
