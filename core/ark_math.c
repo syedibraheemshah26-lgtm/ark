@@ -240,7 +240,7 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
     unpack_rows_quant(m, t, 0, n, buf[0]);
 
     int front = 0;
-    for (size_t done = 0; done < rows; done += n) {
+    for (size_t done = 0; done < rows; ) {
         size_t next0 = done + n;
         size_t nn = (next0 < rows) ? ((rows - next0 < tile_rows) ? rows - next0 : tile_rows) : 0;
         if (nn > 0) unpack_rows_quant(m, t, next0, nn, buf[front ^ 1]);
@@ -256,6 +256,7 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
         ark_madvise_drop((void *)(m->map + t->data_off + done * stride),
                          n * stride);
         front ^= 1;
+        done += n;
         n = nn;
     }
 

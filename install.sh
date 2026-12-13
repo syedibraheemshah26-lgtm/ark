@@ -202,8 +202,8 @@ cat <<'EOF'
   │  ArkForge is ready. Two steps:                           │
   │                                                          │
   │    1.  arkforge                                          │
-  │    2.  open the dashboard, pick Instant Demo,            │
-  │        press "Create & Start Training"                   │
+  │    2.  click + New Model, pick a size and skills,        │
+  │        then press "Create & Start Training"              │
   │                                                          │
   │  Termux / phone:  arkforge --host 0.0.0.0                │
   │  CLI:             arkforge --port 8420 --headless        │

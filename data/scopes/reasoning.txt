@@ -1,0 +1,226 @@
+### Instruction
+A train leaves the station at 9:00 and travels 60 miles per hour. A second train leaves the same station at 10:00 and travels 80 miles per hour on the same track. At what time does the second train catch the first?
+
+### Response
+Step 1. Let t be the number of hours after 9:00 when the second train catches the first.
+Step 2. The first train has traveled 60t miles.
+Step 3. The second train leaves one hour later, so it travels for t - 1 hours at 80 mph: 80(t - 1) miles.
+Step 4. Set the distances equal: 60t = 80(t - 1).
+Step 5. Expand: 60t = 80t - 80.
+Step 6. Move terms: 80 = 20t, so t = 4.
+Step 7. Four hours after 9:00 is 13:00.
+Answer: 1:00 PM.
+
+### Instruction
+If all bloops are razzies and some razzies are lazzies, which statement must be true?
+A. All bloops are lazzies.
+B. Some bloops are lazzies.
+C. No bloops are lazzies.
+D. None of the above must be true.
+
+### Response
+Step 1. All bloops are razzies: bloops is a subset of razzies.
+Step 2. Some razzies are lazzies: at least one razzy is a lazzy.
+Step 3. That lazy razzy may or may not be a bloop.
+Step 4. Therefore no statement about bloops and lazzies is guaranteed.
+Answer: D.
+
+### Instruction
+Compute 17 * 24 without a calculator, showing a mental-math strategy.
+
+### Response
+Step 1. Break 24 into 20 + 4.
+Step 2. 17 * 20 = 340.
+Step 3. 17 * 4 = 68.
+Step 4. Add: 340 + 68 = 408.
+Answer: 408.
+
+### Instruction
+A bag has 3 red, 4 blue, and 5 green marbles. You draw one marble without looking. What is the probability it is not blue?
+
+### Response
+Step 1. Total marbles = 3 + 4 + 5 = 12.
+Step 2. Blue marbles = 4.
+Step 3. Not blue = 12 - 4 = 8.
+Step 4. Probability = 8 / 12 = 2 / 3.
+Answer: 2/3, about 66.7%.
+
+### Instruction
+Write a chain-of-thought solution for: "A rectangle has perimeter 30 and width 6. What is its area?"
+
+### Response
+Step 1. Perimeter = 2 * (length + width).
+Step 2. 30 = 2 * (length + 6).
+Step 3. Divide by 2: 15 = length + 6.
+Step 4. Length = 9.
+Step 5. Area = length * width = 9 * 6 = 54.
+Answer: 54 square units.
+
+### Instruction
+You have two ropes. Each burns completely in exactly 60 minutes, but they burn unevenly. How can you measure 45 minutes?
+
+### Response
+Step 1. Light both ends of rope A and one end of rope B at the same time.
+Step 2. Rope A burns out in 30 minutes because it burns from both ends.
+Step 3. At that moment, rope B has 30 minutes of burn left.
+Step 4. Light the other end of rope B.
+Step 5. Rope B now burns from both ends, so its remaining 30 minutes becomes 15 minutes.
+Step 6. Total time = 30 + 15 = 45 minutes.
+Answer: Use the two ropes as described.
+
+### Instruction
+Explain why the sum of two even numbers is always even.
+
+### Response
+Step 1. An even number can be written as 2a for some integer a.
+Step 2. Another even number can be written as 2b for some integer b.
+Step 3. Their sum is 2a + 2b.
+Step 4. Factor out 2: 2(a + b).
+Step 5. Since a + b is an integer, the sum has the form 2k, so it is even.
+Answer: The sum is always even.
+
+### Instruction
+A farmer has 17 sheep. All but 9 run away. How many are left?
+
+### Response
+Step 1. "All but 9" means every sheep except 9 ran away.
+Step 2. The number that stayed is 9.
+Answer: 9 sheep.
+
+### Instruction
+Solve: 3x + 7 = 22.
+
+### Response
+Step 1. Subtract 7 from both sides: 3x = 15.
+Step 2. Divide both sides by 3: x = 5.
+Step 3. Check: 3(5) + 7 = 15 + 7 = 22.
+Answer: x = 5.
+
+### Instruction
+A sequence starts 2, 6, 12, 20, 30. What is the next term and why?
+
+### Response
+Step 1. Look at differences: 4, 6, 8, 10.
+Step 2. The differences increase by 2 each time.
+Step 3. The next difference is 12.
+Step 4. 30 + 12 = 42.
+Answer: 42.
+
+### Instruction
+Is the statement "If it rains, the ground is wet" equivalent to "If the ground is wet, it rained"? Explain.
+
+### Response
+Step 1. The first statement is rain -> wet ground.
+Step 2. The second is wet ground -> rain.
+Step 3. The second is the converse, not the contrapositive.
+Step 4. Wet ground could come from a sprinkler, so the converse is not logically equivalent.
+Answer: No. The valid equivalent is "If the ground is not wet, it did not rain."
+
+### Instruction
+A shirt costs $40. It is discounted by 25%, then an additional 10% is taken off the sale price. What is the final price?
+
+### Response
+Step 1. First discount: 25% of 40 = 10, so sale price = 30.
+Step 2. Second discount: 10% of 30 = 3.
+Step 3. Final price = 30 - 3 = 27.
+Answer: $27.
+
+### Instruction
+Given the list [5, 1, 9, 3, 7], what is the median and the mean?
+
+### Response
+Step 1. Sort the list: [1, 3, 5, 7, 9].
+Step 2. The middle value is 5, so the median is 5.
+Step 3. Sum = 1 + 3 + 5 + 7 + 9 = 25.
+Step 4. Mean = 25 / 5 = 5.
+Answer: median 5, mean 5.
+
+### Instruction
+A clock shows 3:15. What is the angle between the hour and minute hands?
+
+### Response
+Step 1. Minute hand: 15 minutes is 90 degrees from 12.
+Step 2. Hour hand: 3 hours is 90 degrees, plus 15 minutes is 0.5 * 15 = 7.5 degrees.
+Step 3. Hour hand position = 97.5 degrees.
+Step 4. Difference = 97.5 - 90 = 7.5 degrees.
+Answer: 7.5 degrees.
+
+### Instruction
+Use a truth table to show that P OR NOT P is always true.
+
+### Response
+Step 1. If P is true, then P OR NOT P is true OR false, which is true.
+Step 2. If P is false, then P OR NOT P is false OR true, which is true.
+Step 3. Both possible cases are true.
+Answer: P OR NOT P is a tautology.
+
+### Instruction
+A recipe for 4 people needs 300 grams of rice. How much rice is needed for 10 people?
+
+### Response
+Step 1. Rice per person = 300 / 4 = 75 grams.
+Step 2. For 10 people: 75 * 10 = 750 grams.
+Answer: 750 grams.
+
+### Instruction
+Explain the difference between correlation and causation with a short example.
+
+### Response
+Step 1. Correlation means two things change together.
+Step 2. Causation means one thing makes the other happen.
+Step 3. Ice cream sales and drowning rates both rise in summer.
+Step 4. Ice cream does not cause drowning; hot weather is a common cause.
+Answer: Correlation is not causation.
+
+### Instruction
+What is the next number in 1, 1, 2, 3, 5, 8, ...?
+
+### Response
+Step 1. Each term is the sum of the two previous terms.
+Step 2. 5 + 8 = 13.
+Answer: 13, the next Fibonacci number.
+
+### Instruction
+A cube has side length 3. What is its volume and surface area?
+
+### Response
+Step 1. Volume = side^3 = 3^3 = 27.
+Step 2. Surface area = 6 * side^2 = 6 * 9 = 54.
+Answer: volume 27, surface area 54.
+
+### Instruction
+If 5 machines make 5 widgets in 5 minutes, how long do 100 machines take to make 100 widgets?
+
+### Response
+Step 1. Each machine makes 1 widget in 5 minutes.
+Step 2. 100 machines work in parallel, each making 1 widget in 5 minutes.
+Step 3. Total time is still 5 minutes.
+Answer: 5 minutes.
+
+### Instruction
+Solve the system: x + y = 10, x - y = 4.
+
+### Response
+Step 1. Add the equations: 2x = 14.
+Step 2. x = 7.
+Step 3. Substitute: 7 + y = 10, so y = 3.
+Answer: x = 7, y = 3.
+
+### Instruction
+A jar contains 2 red and 3 white balls. Two balls are drawn without replacement. What is the probability both are red?
+
+### Response
+Step 1. Probability first is red = 2/5.
+Step 2. After removing one red, 1 red and 3 white remain.
+Step 3. Probability second is red = 1/4.
+Step 4. Multiply: (2/5) * (1/4) = 2/20 = 1/10.
+Answer: 1/10.
+
+### Instruction
+Explain how to estimate 49 * 51 using algebra.
+
+### Response
+Step 1. Notice 49 = 50 - 1 and 51 = 50 + 1.
+Step 2. Use (a - b)(a + b) = a^2 - b^2.
+Step 3. 50^2 - 1^2 = 2500 - 1 = 2499.
+Answer: 2499.

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import struct
-from collections import Counter
+from collections import Counter, defaultdict
 
 
 class ByteTokenizer:
@@ -95,23 +96,65 @@ class BPETokenizer:
         self._id_to_bytes = [bytes([i]) for i in range(256)]
         for i, (a, b) in enumerate(self.merges):
             self._id_to_bytes.append(self._id_to_bytes[a] + self._id_to_bytes[b])
+        self._cache: dict[str, list[int]] = {}
 
     @classmethod
     def train(cls, text: str, vocab_size: int) -> "BPETokenizer":
         if vocab_size <= 256:
             return BPETokenizer([])
-        tokens = list(text.encode("utf-8", errors="replace"))
+        # Train on word types weighted by frequency. Re-scanning every byte for
+        # every merge is quadratic on a 60 KB scope corpus; this keeps the same
+        # byte-pair merges but scales with unique words instead of raw length.
+        freq = Counter(re.findall(r"\S+", text))
+        words = {w: tuple(w.encode("utf-8", errors="replace")) for w in freq}
         merges: list[tuple[int, int]] = []
         for new_id in range(256, vocab_size):
-            if len(tokens) < 2:
-                break
-            counts = Counter(zip(tokens, tokens[1:]))
+            counts: Counter = Counter()
+            where: dict[tuple[int, int], set[str]] = defaultdict(set)
+            for w, toks in words.items():
+                f = freq[w]
+                for a, b in zip(toks, toks[1:]):
+                    pair = (a, b)
+                    counts[pair] += f
+                    where[pair].add(w)
             if not counts:
                 break
-            pair, freq = counts.most_common(1)[0]
-            if freq < 2:
+            pair, count = counts.most_common(1)[0]
+            if count < 2:
                 break
             merges.append(pair)
+            for w in where.get(pair, ()):
+                toks = words[w]
+                out = []
+                i = 0
+                n = len(toks)
+                while i < n:
+                    if i + 1 < n and toks[i] == pair[0] and toks[i + 1] == pair[1]:
+                        out.append(new_id)
+                        i += 2
+                    else:
+                        out.append(toks[i])
+                        i += 1
+                words[w] = tuple(out)
+        return BPETokenizer(merges)
+
+    def _encode_word(self, word: str) -> list[int]:
+        cached = self._cache.get(word)
+        if cached is not None:
+            return cached
+        tokens = list(word.encode("utf-8", errors="replace"))
+        while len(tokens) > 1:
+            best_rank = None
+            best_i = -1
+            for i in range(len(tokens) - 1):
+                r = self._ranks.get((tokens[i], tokens[i + 1]))
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_i = i
+            if best_i < 0:
+                break
+            pair = (tokens[best_i], tokens[best_i + 1])
+            new_id = 256 + int(best_rank)
             out = []
             i = 0
             n = len(tokens)
@@ -123,25 +166,19 @@ class BPETokenizer:
                     out.append(tokens[i])
                     i += 1
             tokens = out
-        return BPETokenizer(merges)
+        self._cache[word] = tokens
+        return tokens
 
     def encode(self, text: str) -> list[int]:
-        tokens = list(text.encode("utf-8", errors="replace"))
-        if not tokens:
+        if not text:
             return []
-        while len(tokens) > 1:
-            best_rank = None
-            best_i = -1
-            for i in range(len(tokens) - 1):
-                r = self._ranks.get((tokens[i], tokens[i + 1]))
-                if r is not None and (best_rank is None or r < best_rank):
-                    best_rank = r
-                    best_i = i
-            if best_i < 0:
-                break
-            new_id = 256 + int(best_rank)
-            tokens[best_i : best_i + 2] = [new_id]
-        return tokens
+        out: list[int] = []
+        for part in re.findall(r"\s+|\S+", text):
+            if part.isspace():
+                out.extend(part.encode("utf-8", errors="replace"))
+            else:
+                out.extend(self._encode_word(part))
+        return out
 
     def decode(self, ids: list[int]) -> str:
         out = bytearray()

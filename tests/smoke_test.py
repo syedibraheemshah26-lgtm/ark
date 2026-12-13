@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end smoke test for ArkForge.
 
-Creates a tiny model through the HTTP API, trains it for 20 MeZO steps on the
-starter corpus, verifies the .arkmodel file and RAM bound, then generates text
-and checks the Ark X-Ray trace.
+Exercises the modern workflow: scopes, target sizing, a 5M model, 20 MeZO
+steps on the bundled scope corpus, scope switching, capacity expansion, X-Ray
+generation, and the .arkmodel header.
 """
 
 from __future__ import annotations
@@ -43,8 +43,7 @@ def req(url: str, method: str = "GET", body: dict | None = None, timeout: float 
     r = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
-            raw = resp.read()
-            return resp.status, raw
+            return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
 
@@ -73,6 +72,19 @@ def wait_health(base: str, proc: subprocess.Popen, timeout: float = 30.0) -> Non
     raise RuntimeError("server did not become healthy")
 
 
+def wait_status(base: str, mid: str, wanted: set[str], timeout: float = 180.0) -> dict:
+    t0 = time.time()
+    last = {}
+    while time.time() - t0 < timeout:
+        last = jreq(base + f"/api/models/{mid}")
+        if last.get("status") in wanted:
+            return last
+        if last.get("status") == "failed":
+            raise RuntimeError(f"training failed: {last.get('error')}")
+        time.sleep(0.2)
+    raise RuntimeError(f"timeout waiting for {wanted}; last={last}")
+
+
 def main() -> int:
     if not CORE.exists():
         print("core binary missing; running make…")
@@ -94,7 +106,51 @@ def main() -> int:
         wait_health(base, proc)
         print("✓ server healthy")
 
-        # SSE endpoint should immediately emit a snapshot.
+        scopes = jreq(base + "/api/scopes")
+        ids = {s["id"] for s in scopes["scopes"]}
+        assert ids == {"reasoning", "coding", "uiux", "web3d", "agentic", "general"}, ids
+        assert all(s["available"] for s in scopes["scopes"]), "offline scope corpus missing"
+        print("✓ six offline training scopes available")
+
+        shape = jreq(base + "/api/estimate?target=5M")
+        assert 3_500_000 <= shape["virtual_params"] <= 6_500_000, shape
+        assert shape["d_model"] > 0 and shape["layers"] >= 2 and shape["loops"] >= 1
+        print(f"✓ target sizing 5M → d{shape['d_model']} · {shape['layers']}L · "
+              f"{shape['loops']}× · {shape['virtual_label']} virtual")
+
+        cur = jreq(base + "/api/models/create", "POST", {
+            "name": "Curriculum Test",
+            "target_params": "1M",
+            "scopes": ["general"],
+            "vocab": 256,
+        })
+        assert cur["loops_max"] >= 2, cur
+        assert (cur.get("train_defaults") or {}).get("curriculum") is True, cur
+        jreq(base + "/api/train/start", "POST", {
+            "id": cur["id"], "mode": "continuous", "steps": 3, "ctx": 128,
+            "loops": 1, "batch": 1, "lr": 0.0005, "stage_steps": 1,
+        })
+        unfolded = wait_status(base, cur["id"], {"completed"})
+        assert int(unfolded["steps"]) == 3, unfolded
+        assert int(unfolded["cur_loops"]) >= 2, unfolded
+        assert int(unfolded["cur_ctx"]) >= 512, unfolded
+        print(f"✓ curriculum unfolds depth to {unfolded['cur_loops']}× · "
+              f"context {unfolded['cur_ctx']} · no crash")
+
+        tile_model = Path(home) / "tiling.arkmodel"
+        subprocess.run([
+            str(CORE), "create", "--out", str(tile_model), "--vocab", "64",
+            "--d-model", "2048", "--heads", "16", "--kv-heads", "4",
+            "--ff", "8192", "--layers", "1", "--loops", "1",
+            "--max-seq", "8", "--quant", "ternary",
+        ], check=True, stdout=subprocess.DEVNULL)
+        tile_out = subprocess.check_output([
+            str(CORE), "generate", "--model", str(tile_model),
+            "--prompt-tokens", "1,2", "--max-tokens", "1", "--trace",
+        ], text=True)
+        assert '"event":"generated"' in tile_out, tile_out
+        print("✓ streamed matmul tiles beyond one 2 MB window")
+
         got = ""
         with urllib.request.urlopen(base + "/api/events", timeout=5) as sse:
             for _ in range(12):
@@ -106,10 +162,15 @@ def main() -> int:
         print("✓ SSE stream emits snapshot")
 
         meta = jreq(base + "/api/models/create", "POST", {
-            "name": "Smoke Test", "preset": "tiny",
+            "name": "Smoke Test",
+            "target_params": "5M",
+            "scopes": ["reasoning", "coding"],
+            "vocab": 512,
         })
         mid = meta["id"]
-        assert meta["virtual_params"] >= meta["physical_params"] > 0
+        assert meta["status"] == "ready"
+        assert meta["scopes"] == ["reasoning", "coding"]
+        assert 3_500_000 <= meta["virtual_params"] <= 6_500_000, meta
         assert meta["disk_bytes"] > 1024
         assert meta["dataset_tokens"] > 100
         model_path = Path(home) / "models" / mid / "model.arkmodel"
@@ -118,30 +179,56 @@ def main() -> int:
               f"{meta['virtual_params']:,} virtual, {meta['disk_bytes']/1024:.0f} KB")
 
         jreq(base + "/api/train/start", "POST", {
-            "id": mid, "steps": 20, "ctx": 64, "loops": 1, "batch": 1,
-            "lr": 0.001, "curriculum": False, "stage_steps": 40,
+            "id": mid, "mode": "continuous", "steps": 5, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02,
         })
-        print("✓ training started (20 steps)")
+        first = wait_status(base, mid, {"completed"})
+        assert int(first["steps"]) == 5, first
+        assert first["scope_steps"]["reasoning"] == 5
+        assert first["scope_steps"]["coding"] == 5
+        print("✓ trained 5 warmup steps · per-scope counters advance")
 
-        t0 = time.time()
-        final = None
-        while time.time() - t0 < 180:
-            m = jreq(base + f"/api/models/{mid}")
-            if m.get("status") in ("completed", "stopped", "failed"):
-                final = m
-                break
-            time.sleep(0.15)
-        if final is None:
-            raise RuntimeError("training did not finish within 180s")
-        assert final["status"] == "completed", f"training status: {final.get('status')} {final.get('error')}"
-        assert int(final.get("steps") or 0) >= 20, "did not record 20 steps"
-        assert int(final.get("tokens_trained") or 0) > 0
+        jreq(base + f"/api/models/{mid}/scopes", "POST", {
+            "scopes": ["reasoning", "coding", "uiux"],
+            "online": False,
+        })
+        scoped = jreq(base + f"/api/models/{mid}")
+        assert scoped["scopes"] == ["reasoning", "coding", "uiux"]
+        assert scoped["scope_steps"]["reasoning"] == 5
+        assert scoped["scope_steps"]["coding"] == 5
+        assert scoped["scope_steps"]["uiux"] == 0
+        print("✓ scopes can be extended while paused; history preserved")
+
+        jreq(base + "/api/train/resume", "POST", {
+            "id": mid, "mode": "continuous", "steps": 15, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02,
+        })
+        final = wait_status(base, mid, {"completed"})
+        assert int(final["steps"]) == 20, final
+        assert final["scope_steps"]["reasoning"] == 20
+        assert final["scope_steps"]["coding"] == 20
+        assert final["scope_steps"]["uiux"] == 15
         loss = final.get("loss")
         assert loss is not None and math.isfinite(float(loss)), "loss is not finite"
         peak = float(final.get("peak_ram_mb") or final.get("last_ram_mb") or 0)
         assert peak < 300, f"engine RAM bound exceeded: {peak} MB"
         print(f"✓ trained 20 steps · loss {float(loss):.4f} · "
               f"peak engine RAM {peak:.1f} MB")
+
+        expanded = jreq(base + f"/api/models/{mid}/expand", "POST", {"target_params": "20M"})
+        assert expanded["loops_max"] > meta["loops_max"], expanded
+        assert expanded["virtual_params"] > meta["virtual_params"], expanded
+        assert 15_000_000 <= expanded["virtual_params"] <= 25_000_000, expanded
+        print(f"✓ expanded to {expanded['virtual_label']} · "
+              f"{expanded['loops_max']}× folded · weights preserved")
+
+        info = json.loads(subprocess.check_output(
+            [str(CORE), "info", "--model", str(model_path)], text=True
+        ))
+        assert info["loops_max"] == expanded["loops_max"], (info, expanded)
+        assert info["loops_capacity"] >= 64, info
+        assert info["virtual_params"] == expanded["virtual_params"], (info, expanded)
+        print("✓ .arkmodel header persists expansion and capacity")
 
         chat = jreq(base + "/api/chat", "POST", {
             "id": mid, "prompt": "The lantern keeper",
@@ -151,13 +238,13 @@ def main() -> int:
         assert isinstance(chat.get("tokens"), list)
         assert len(chat.get("prompt_pieces", [])) == len(chat.get("prompt_tokens", []))
         assert len(chat.get("trace", [])) == len(chat.get("prompt_tokens", []))
-        assert chat.get("loops", 0) >= 1
+        assert chat.get("loops", 0) >= expanded["loops_max"]
         print(f"✓ generated {len(chat['tokens'])} tokens · "
               f"X-Ray trace {len(chat['trace'])} prompt positions · "
               f"retention {100*float(chat.get('retention', 0)):.1f}%")
 
-        info = jreq(base + "/api/models")
-        assert any(m["id"] == mid for m in info["models"])
+        zoo = jreq(base + "/api/models")
+        assert any(m["id"] == mid for m in zoo["models"])
         print("✓ model appears in zoo")
 
         print("\nSMOKE TEST PASS")

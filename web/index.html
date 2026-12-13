@@ -4,145 +4,224 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#07090f">
-<title>ArkForge — Attention Routing Kernels</title>
+<title>ArkForge — fold a brain into your laptop</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="bg-grid"></div>
-<div class="bg-glow"></div>
+<div class="ambient"></div>
 
-<header class="topbar">
-  <div class="brand">
-    <div class="logo"><span>Λ</span></div>
-    <div class="brand-text">
-      <h1>ARKFORGE</h1>
-      <p>Attention Routing Kernels</p>
-    </div>
-  </div>
-
-  <nav class="tabs" id="tabs">
-    <button class="tab active" data-tab="train">Train</button>
-    <button class="tab" data-tab="models">Models <span class="count" id="modelCount">0</span></button>
-    <button class="tab" data-tab="chat">Playground</button>
-    <button class="tab" data-tab="about">About</button>
-  </nav>
-
-  <div class="topstats">
-    <span class="pill" id="corePill"><i class="dot"></i> core</span>
-    <span class="pill mono" id="ramPill">RAM —</span>
-    <span class="pill mono" id="loopPill">1× depth</span>
-  </div>
-</header>
-
-<main>
-  <!-- ============================= TRAIN ============================= -->
-  <section class="tab-panel active" id="tab-train">
-    <div class="hero">
-      <div>
-        <p class="eyebrow">SPACE-FOLDED TRAINING</p>
-        <h2>Train a billion-parameter <em>virtual</em> model on a potato.</h2>
-        <p class="lede">Ark routes each token to a KV cache or a recurrent state, folds layers vertically, and streams 1.58-bit weights from disk. No GPU. No PyTorch. No 10× optimizer state.</p>
-      </div>
-      <div class="hero-metrics">
-        <div><b id="heroRam">—</b><span>engine RAM</span></div>
-        <div><b>10%</b><span>KV retained</span></div>
-        <div><b>8×</b><span>max folding</span></div>
+<div class="app" id="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="side-head">
+      <div class="logo"><span>Λ</span></div>
+      <div class="brand-text">
+        <h1>ARKFORGE</h1>
+        <p>space-folded models</p>
       </div>
     </div>
 
-    <div class="train-layout">
-      <!-- Creator -->
-      <div class="panel create-panel">
-        <div class="panel-head">
-          <div><span class="step-no">01</span><h3>Create a model</h3></div>
-          <span class="hint">pick a preset or go custom</span>
+    <button class="new-model" id="newModelBtn" type="button"><span>+</span> New Model</button>
+
+    <div class="side-label"><span>Your models</span><span id="modelCount">0</span></div>
+    <div class="model-list" id="modelList"></div>
+
+    <div class="side-foot">
+      <span class="pill" id="corePill"><i class="dot"></i> core</span>
+      <span class="pill mono" id="ramPill">RAM —</span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="main-head">
+      <button class="menu-btn" id="menuBtn" type="button" aria-label="Toggle sidebar">☰</button>
+      <div class="head-title">
+        <h2 id="wsName">Choose a model</h2>
+        <p id="wsSub">Create one, or pick a session from the sidebar.</p>
+      </div>
+      <div class="head-actions">
+        <span class="status-badge" id="wsStatus">idle</span>
+        <a class="btn ghost small" id="exportBtn" href="#" hidden>Export .arkmodel</a>
+      </div>
+    </header>
+
+    <div class="summary-strip" id="summaryStrip">
+      <div><span>Target</span><b id="sumTarget">—</b></div>
+      <div><span>Depth</span><b id="sumDepth">—</b></div>
+      <div><span>Skills</span><b id="sumScopes">—</b></div>
+      <div><span>Engine RAM</span><b id="sumRam">—</b></div>
+      <div><span>Progress</span><b id="sumProgress">—</b></div>
+    </div>
+
+    <nav class="ws-tabs" id="wsTabs">
+      <button class="active" data-ws="train" type="button">Train &amp; Scopes</button>
+      <button data-ws="chat" type="button">Chat &amp; X-Ray</button>
+      <button data-ws="telemetry" type="button">Advanced Telemetry</button>
+    </nav>
+
+    <!-- ========================= TRAIN ========================= -->
+    <section class="ws-panel active" id="ws-train">
+      <div class="empty-state" id="trainEmpty">
+        <div class="empty-orb">Λ</div>
+        <h3>No model selected</h3>
+        <p>Pick a size, choose the skills, and ArkForge handles the rest. You never touch a learning rate unless you want to.</p>
+        <button class="btn primary" id="emptyNewBtn" type="button">+ New Model</button>
+      </div>
+
+      <div id="trainWorkspace" hidden>
+        <div class="grid-2">
+          <article class="card size-card">
+            <div class="card-head">
+              <div><span class="kicker">CAPACITY</span><h3>Target brain size</h3></div>
+              <button class="btn ghost small" id="expandBtn" type="button">Expand</button>
+            </div>
+            <div class="size-hero"><b id="sizeVirtual">—</b><span>virtual parameters</span></div>
+            <div class="size-facts">
+              <div><span>Requested</span><b id="sizeTarget">—</b></div>
+              <div><span>Physical</span><b id="sizePhysical">—</b></div>
+              <div><span>On disk</span><b id="sizeDisk">—</b></div>
+              <div><span>Live RAM</span><b id="sizeRam">—</b></div>
+            </div>
+            <div class="depth-row">
+              <span>Fold depth</span>
+              <div class="ladder" id="loopLadder">
+                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span><span data-k="16">16×</span>
+              </div>
+              <b id="depthLabel">—</b>
+            </div>
+            <p class="hint" id="expandHint">Pause training to expand capacity without losing weights.</p>
+          </article>
+
+          <article class="card scopes-card">
+            <div class="card-head">
+              <div><span class="kicker">SKILLS</span><h3>Training scopes</h3></div>
+              <span class="hint" id="scopeHint">Select what it learns</span>
+            </div>
+            <div class="scope-grid" id="scopeGrid"></div>
+            <div class="scope-actions">
+              <button class="btn ghost small" id="applyScopesBtn" type="button" hidden>Apply scope changes</button>
+              <label class="online-check"><input type="checkbox" id="trainOnline"> Auto-fetch fresh examples</label>
+              <span class="hint" id="scopeStatus"></span>
+            </div>
+            <details class="custom-data">
+              <summary>Custom text / upload</summary>
+              <div class="dropzone" id="dropzone">
+                <input type="file" id="fileInput" accept=".txt,.md,.jsonl" multiple hidden>
+                <b>Drop .txt, .md or .jsonl</b>
+                <span>or <button class="link" id="browseBtn" type="button">browse files</button></span>
+              </div>
+              <textarea id="customText" placeholder="Optional: paste your own training text here…" spellcheck="false"></textarea>
+              <div class="file-tags" id="fileTags"></div>
+            </details>
+          </article>
         </div>
 
-        <div class="presets" id="presets"></div>
-
-        <details class="advanced" id="customBox">
-          <summary>Custom mode <span>physical dimensions, loops, context</span></summary>
-          <div class="adv-grid">
-            <label>d_model<input type="number" id="cD" value="96" min="32" step="16"></label>
-            <label>heads<input type="number" id="cH" value="6" min="1" step="1"></label>
-            <label>KV heads<input type="number" id="cKV" value="2" min="1" step="1"></label>
-            <label>FFN width<input type="number" id="cFF" value="256" min="32" step="16"></label>
-            <label>physical layers<input type="number" id="cL" value="2" min="1" step="1"></label>
-            <label>max loops<input type="number" id="cK" value="4" min="1" step="1"></label>
-            <label>max seq<input type="number" id="cSeq" value="512" min="64" step="64"></label>
-            <label>vocab target<input type="number" id="cVocab" value="512" min="256" step="64"></label>
+        <article class="card train-card">
+          <div class="card-head">
+            <div><span class="kicker">TRAINING</span><h3>Session</h3></div>
+            <span class="hint" id="sessionHint">Train smoothly until you pause</span>
           </div>
-          <p class="tiny-note">Custom models are created in FP32 so the tiny demo can actually learn with MeZO. Presets use ternary / int4 storage.</p>
-        </details>
 
-        <details class="advanced" id="trainOpts">
-          <summary>Training schedule <span>MeZO steps, context, unfolding</span></summary>
-          <div class="adv-grid">
-            <label>steps<input type="number" id="tSteps" value="300" min="1" step="1"></label>
-            <label>context<input type="number" id="tCtx" value="64" min="8" step="8"></label>
-            <label>start loops<input type="number" id="tLoops" value="1" min="1" step="1"></label>
-            <label>batch<input type="number" id="tBatch" value="4" min="1" step="1"></label>
-            <label>learning rate<input type="number" id="tLr" value="0.0005" min="0.00001" step="0.0001"></label>
-            <label>stage steps<input type="number" id="tStage" value="100" min="1" step="1"></label>
-            <label class="check-label">unfold curriculum
-              <span class="check"><input type="checkbox" id="tCurriculum"> <span>1→2→4→8 loops</span></span>
+          <div class="train-controls">
+            <label>Pace
+              <select id="trainMode">
+                <option value="continuous">Continuous · until I pause</option>
+                <option value="warmup">Quick Warmup · 500 steps</option>
+                <option value="skill">Skill Pass · 5,000 steps</option>
+                <option value="deep">Deep Run · 25,000 steps</option>
+                <option value="target_loss">Target loss</option>
+              </select>
             </label>
+            <label id="lossTargetWrap" hidden>Target loss<input id="targetLoss" type="number" value="1.8" min="0.1" step="0.1"></label>
+            <label>Start loops<input id="startLoops" type="number" value="1" min="1" step="1"></label>
+            <label>Context<input id="trainCtx" type="number" value="256" min="16" step="16"></label>
           </div>
-        </details>
 
-        <div class="dataset">
-          <div class="dataset-head">
-            <div><span class="step-no">02</span><h3>Feed it text</h3></div>
-            <span class="hint" id="charCount">0 chars</span>
+          <div class="hero-progress">
+            <div class="progress-top"><span id="progressLabel">Ready to train</span><b id="progressPct">0%</b></div>
+            <div class="progress"><div class="progress-fill" id="progressFill"></div></div>
+            <div class="progress-meta">
+              <span id="stepLabel">0 steps</span>
+              <span id="etaLabel">ETA —</span>
+              <span id="tokenLabel">0 tokens</span>
+            </div>
           </div>
-          <div class="dropzone" id="dropzone">
-            <input type="file" id="fileInput" accept=".txt,.md,.jsonl" multiple hidden>
-            <div class="drop-icon">↓</div>
-            <p><b>Drop</b> .txt, .md or .jsonl here</p>
-            <span>or <button class="link" id="browseBtn" type="button">browse files</button></span>
-          </div>
-          <textarea id="datasetText" placeholder="Paste raw text here, or load the built-in starter corpus…" spellcheck="false"></textarea>
-          <div class="row-btns">
-            <button class="btn ghost" id="starterBtn" type="button">Load starter corpus</button>
-            <button class="btn ghost" id="clearDataBtn" type="button">Clear</button>
-            <span class="file-tags" id="fileTags"></span>
-          </div>
-        </div>
 
-        <div class="create-foot">
-          <label class="name-field">Model name
-            <input type="text" id="modelName" maxlength="60" placeholder="My folded model">
-          </label>
-          <button class="btn primary big" id="createBtn" type="button">
-            <span class="btn-label">Create &amp; Start Training</span>
-            <span class="spinner" hidden></span>
-          </button>
-        </div>
-        <p class="tiny-note">The engine writes a flat <code>.arkmodel</code> file, mmaps it, and streams 2 MB tiles. Nothing is uploaded.</p>
+          <div class="train-buttons">
+            <button class="btn primary big" id="startBtn" type="button">Start training</button>
+            <button class="btn big" id="pauseBtn" type="button" hidden>Pause</button>
+            <button class="btn big" id="resumeBtn" type="button" hidden>Resume training</button>
+            <button class="btn danger big" id="stopBtn" type="button" hidden>Stop</button>
+          </div>
+
+          <div class="status-strip" id="statusStrip">Target: — &nbsp;•&nbsp; Learning: — &nbsp;•&nbsp; Depth: — &nbsp;•&nbsp; RAM: —</div>
+          <div class="scope-progress" id="scopeProgress"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ========================= CHAT ========================= -->
+    <section class="ws-panel" id="ws-chat">
+      <div class="empty-state" id="chatEmpty">
+        <div class="empty-orb">✦</div>
+        <h3>Pick a model to chat</h3>
+        <p>You can test a model while it trains or while it is paused. X-Ray shows which prompt tokens stayed in the exact KV cache and which were folded.</p>
       </div>
 
-      <!-- Live training -->
-      <div class="panel live-panel">
-        <div class="panel-head">
-          <div><span class="step-no">03</span><h3>Live forge</h3></div>
-          <span class="status-badge" id="liveStatus">idle</span>
+      <div class="chat-layout" id="chatWorkspace" hidden>
+        <div class="card chat-card">
+          <div class="chat-controls">
+            <label>Max tokens<input type="number" id="chatMax" value="48" min="1" max="512"></label>
+            <label>Temperature<input type="range" id="chatTemp" min="0.1" max="1.8" step="0.1" value="0.6"><output id="chatTempOut">0.6</output></label>
+            <label>Top-k<input type="range" id="chatTopK" min="1" max="200" step="1" value="20"><output id="chatTopKOut">20</output></label>
+            <label class="xray-toggle"><input type="checkbox" id="xrayToggle" checked> Live Ark X-Ray</label>
+          </div>
+
+          <div class="prompt-box">
+            <textarea id="chatPrompt" placeholder="Ask your model something. Keep prompts close to what it learned." spellcheck="false">The lantern keeper</textarea>
+            <div class="prompt-foot">
+              <div class="examples">
+                <button class="chip" data-example="The lantern keeper" type="button">continue a story</button>
+                <button class="chip" data-example="If it is raining, then" type="button">logic</button>
+                <button class="chip" data-example="A map does not have to" type="button">explain</button>
+              </div>
+              <button class="btn primary" id="sendBtn" type="button">Generate</button>
+            </div>
+          </div>
+
+          <div class="response" id="response">
+            <div class="response-empty">Select a model and generate. The X-Ray view colors every prompt token by its routing decision.</div>
+          </div>
         </div>
 
-        <div class="run-title">
-          <div>
-            <h4 id="runName">No active run</h4>
-            <p id="runSub">Create a model to begin.</p>
+        <aside class="card xray-card">
+          <div class="card-head"><h3>Ark X-Ray</h3><span class="hint">write-time routing</span></div>
+          <p class="tiny-note">Cyan = kept in the exact KV cache. Orange = folded into the fixed-size recurrent state. Mixed = retained in some layer-groups.</p>
+          <div class="legend">
+            <span><i class="swatch cyan"></i> r<sub>t</sub> = 1 · KV</span>
+            <span><i class="swatch orange"></i> r<sub>t</sub> = 0 · state</span>
+            <span><i class="swatch mixed"></i> partial</span>
           </div>
-          <div class="run-controls">
-            <button class="icon-btn" id="pauseBtn" title="Pause" disabled>❚❚</button>
-            <button class="icon-btn" id="resumeBtn" title="Resume" disabled>▶</button>
-            <button class="icon-btn danger" id="stopBtn" title="Stop" disabled>■</button>
+          <div class="xray-prompt" id="xrayPrompt"><span class="muted">No prompt yet.</span></div>
+          <div class="xray-stats">
+            <div><label>Retained</label><b id="xRetained">—</b></div>
+            <div><label>Folded</label><b id="xFolded">—</b></div>
+            <div><label>Loops</label><b id="xLoops">—</b></div>
+            <div><label>Engine RAM</label><b id="xRam">—</b></div>
           </div>
-        </div>
+          <div class="xray-note" id="xrayNote"></div>
+        </aside>
+      </div>
+    </section>
 
-        <div class="progress"><div class="progress-fill" id="progressFill"></div></div>
-        <div class="progress-meta"><span id="stepLabel">step 0</span><span id="progressPct">0%</span></div>
+    <!-- ========================= TELEMETRY ========================= -->
+    <section class="ws-panel" id="ws-telemetry">
+      <div class="empty-state" id="telemetryEmpty">
+        <div class="empty-orb">∿</div>
+        <h3>No live telemetry</h3>
+        <p>Start training and the detailed charts appear here. The summary strip above stays visible on every tab.</p>
+      </div>
 
+      <div id="telemetryWorkspace" hidden>
         <div class="metric-grid">
           <div class="metric"><label>Loss</label><b id="mLoss">—</b><span id="mPpl">perplexity —</span></div>
           <div class="metric"><label>Throughput</label><b id="mTok">—</b><span id="mSteps">— steps/s</span></div>
@@ -195,8 +274,8 @@
           <div class="ark-facts">
             <div><label>Recurrent compression</label><b id="compression">1 : 9</b></div>
             <div><label>Unfolded depth</label>
-              <div class="ladder" id="loopLadder">
-                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span>
+              <div class="ladder" id="telemetryLadder">
+                <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span><span data-k="16">16×</span>
               </div>
             </div>
             <div><label>Context window</label><b id="ctxVal">—</b></div>
@@ -205,152 +284,105 @@
 
         <div class="log" id="runLog"><div class="log-empty">Telemetry will stream here.</div></div>
       </div>
-    </div>
-  </section>
+    </section>
+  </main>
+</div>
 
-  <!-- ============================= MODELS ============================= -->
-  <section class="tab-panel" id="tab-models">
-    <div class="section-head">
-      <div>
-        <p class="eyebrow">MODEL ZOO</p>
-        <h2>Everything you have forged</h2>
-      </div>
-      <div class="filters" id="modelFilters">
-        <button class="chip active" data-filter="all">All</button>
-        <button class="chip" data-filter="training">Training</button>
-        <button class="chip" data-filter="completed">Completed</button>
-      </div>
-    </div>
-    <div class="model-grid" id="modelGrid"></div>
-    <div class="empty" id="modelEmpty" hidden>
-      <div class="empty-mark">Λ</div>
-      <h3>No models yet</h3>
-      <p>Go to Train, pick Instant Demo, and press Create &amp; Start Training.</p>
-      <button class="btn primary" data-goto="train">Start a model</button>
-    </div>
-  </section>
+<!-- ========================= NEW MODEL MODAL ========================= -->
+<div class="modal" id="newModal" hidden>
+  <div class="modal-card">
+    <button class="modal-close" id="closeModal" type="button" aria-label="Close">×</button>
+    <span class="kicker">NEW MODEL</span>
+    <h2>Build a brain for your hardware</h2>
+    <p class="modal-lede">Pick a target size. ArkForge chooses the layers, width, and fold depth that fit your RAM.</p>
 
-  <!-- ============================= CHAT ============================= -->
-  <section class="tab-panel" id="tab-chat">
-    <div class="section-head">
-      <div>
-        <p class="eyebrow">PLAYGROUND</p>
-        <h2>Chat &amp; inspect the router</h2>
-      </div>
-      <label class="toggle">
-        <input type="checkbox" id="xrayToggle" checked>
-        <span class="track"></span>
-        <span>Live Ark X-Ray</span>
-      </label>
+    <label class="field">Model name<input id="modelName" maxlength="60" placeholder="My folded model"></label>
+
+    <div class="size-chips" id="sizeChips">
+      <button class="chip active" data-params="1000000" type="button">Instant Demo <b>1M</b></button>
+      <button class="chip" data-params="50000000" type="button">50M</button>
+      <button class="chip" data-params="500000000" type="button">500M</button>
+      <button class="chip" data-params="2000000000" type="button">2B</button>
+      <button class="chip" data-params="5000000000" type="button">5B</button>
+      <button class="chip" data-params="10000000000" type="button">10B</button>
     </div>
 
-    <div class="chat-layout">
-      <div class="panel chat-panel">
-        <div class="chat-controls">
-          <label>Model<select id="chatModel"></select></label>
-          <label>Max tokens<input type="number" id="chatMax" value="48" min="1" max="512"></label>
-          <label>Temperature<input type="range" id="chatTemp" min="0.1" max="1.8" step="0.1" value="0.6"><output id="chatTempOut">0.6</output></label>
-          <label>Top-k<input type="range" id="chatTopK" min="1" max="200" step="1" value="20"><output id="chatTopKOut">20</output></label>
-        </div>
-
-        <div class="prompt-box">
-          <textarea id="chatPrompt" placeholder="Ask your model something. It was trained on your text, so keep prompts close to that style." spellcheck="false">The lantern keeper</textarea>
-          <div class="prompt-foot">
-            <div class="examples">
-              <button class="chip" data-example="The lantern keeper">continue a story</button>
-              <button class="chip" data-example="If it is raining, then">logic</button>
-              <button class="chip" data-example="A map does not have to">explain</button>
-            </div>
-            <button class="btn primary" id="sendBtn" type="button">Generate</button>
-          </div>
-        </div>
-
-        <div class="response" id="response">
-          <div class="response-empty">Select a model and generate. The X-Ray view highlights which prompt tokens the router kept in the exact KV cache (cyan) versus folded into the recurrent state (orange).</div>
-        </div>
-      </div>
-
-      <aside class="panel xray-panel">
-        <div class="panel-head"><h3>Ark X-Ray</h3><span class="hint">write-time routing</span></div>
-        <p class="tiny-note">Each prompt token is routed in every physical layer and KV group. Cyan = retained everywhere for exponential attention. Green/cyan blend = retained in some groups. Orange = folded into the fixed-size recurrent state.</p>
-        <div class="legend">
-          <span><i class="swatch cyan"></i> r<sub>t</sub> = 1 · KV cache</span>
-          <span><i class="swatch orange"></i> r<sub>t</sub> = 0 · recurrent</span>
-          <span><i class="swatch mixed"></i> partial</span>
-        </div>
-        <div class="xray-prompt" id="xrayPrompt"><span class="muted">No prompt yet.</span></div>
-        <div class="xray-stats">
-          <div><label>Retained</label><b id="xRetained">—</b></div>
-          <div><label>Folded</label><b id="xFolded">—</b></div>
-          <div><label>Loops</label><b id="xLoops">—</b></div>
-          <div><label>Engine RAM</label><b id="xRam">—</b></div>
-        </div>
-        <div class="xray-note" id="xrayNote"></div>
-      </aside>
-    </div>
-  </section>
-
-  <!-- ============================= ABOUT ============================= -->
-  <section class="tab-panel" id="tab-about">
-    <div class="section-head">
-      <div>
-        <p class="eyebrow">UNDER THE HOOD</p>
-        <h2>Four systems, one tiny binary</h2>
-      </div>
-      <a class="btn ghost" href="/docs/Ark.pdf" target="_blank" rel="noopener">Read the Ark paper</a>
+    <div class="size-slider-row">
+      <input type="range" id="sizeSlider" min="0" max="1000" value="0" step="1">
+      <input id="sizeInput" value="1M" spellcheck="false">
     </div>
 
-    <div class="about-grid">
-      <article class="about-card">
-        <span class="about-no">01</span>
-        <h3>Attention Routing Kernels</h3>
-        <p>A per-token router sends each entry to exactly one memory. Retained tokens stay in a packed KV cache and use the exponential kernel. The rest fold into a fixed-size recurrent state through the non-negative 1+ELU feature map. Both branches share a learned decay and one normalizer.</p>
-        <div class="code-line">p<sub>t</sub> = σ(W<sub>R</sub>x<sub>t</sub>) · r<sub>t</sub> = [p<sub>t</sub> &gt; τ]</div>
-      </article>
-      <article class="about-card">
-        <span class="about-no">02</span>
-        <h3>Vertical Space Folding</h3>
-        <p>Only L physical blocks live on disk. Token states loop through them K times, with tiny per-loop step embeddings and gates. A per-layer depth router lets easy tokens exit early, so only hard tokens pay for the full virtual stack.</p>
-        <div class="code-line">L<sub>phys</sub> = 16 · K = 8 → 128 virtual layers</div>
-      </article>
-      <article class="about-card">
-        <span class="about-no">03</span>
-        <h3>Chocolate Drip Streaming</h3>
-        <p>Weights are packed as 1.58-bit ternary (5 per byte) or 4-bit ints. The engine mmaps a flat .arkmodel file and streams 2 MB tiles through a ping-pong double buffer, dropping pages with madvise so RSS stays flat.</p>
-        <div class="code-line">10B virtual ≈ 1.25B physical × 1.58 bit ≈ 250 MB</div>
-      </article>
-      <article class="about-card">
-        <span class="about-no">04</span>
-        <h3>Forward-Only MeZO</h3>
-        <p>No backward graph, no AdamW state. A deterministic RNG perturbs the active weight tiles by ±ε, two forward passes measure ΔL, and the scalar estimate is applied directly to disk. Router distillation adds a sampled-query KL loss with |Q| = 10.</p>
-        <div class="code-line">θ ← θ − lr · (L(θ+εz) − L(θ−εz)) / (2ε) · z</div>
-      </article>
-    </div>
-
-    <div class="panel about-bottom">
-      <div>
-        <h3>Two commands, zero dependencies</h3>
-        <pre class="terminal">$ bash install.sh
-$ arkforge</pre>
-        <p class="tiny-note">Linux · macOS · Windows (WSL/MSYS2) · Android Termux. The server is Python standard library only. The engine is portable C11.</p>
-      </div>
-      <div>
-        <h3>Honest limits</h3>
-        <ul class="limits">
-          <li>MeZO is sample-inefficient; tiny models need a few hundred steps to show a clear loss drop.</li>
-          <li>Large presets are real on-disk models, but CPU training them is slow. Start with Instant Demo.</li>
-          <li>Quantized training uses coarse sign updates; FP32 custom models use smooth MeZO updates.</li>
-          <li>This is a research playground, not a production LLM.</li>
-        </ul>
+    <div class="preview-card" id="previewCard">
+      <div class="preview-main"><span>Target brain size</span><b id="previewTarget">1M</b><small>virtual parameters</small></div>
+      <div class="preview-facts">
+        <div><span>Actual storage</span><b id="previewDisk">—</b></div>
+        <div><span>Live RAM needed</span><b id="previewRam">—</b></div>
+        <div><span>Shape</span><b id="previewShape">—</b></div>
+        <div><span>Can expand to</span><b id="previewMax">—</b></div>
       </div>
     </div>
-  </section>
-</main>
 
-<footer>
-  <span>ArkForge 1.0 · portable C11 · stdlib Python</span>
-  <span class="mono">Attention Routing Kernels · arXiv 2612.06276</span>
-</footer>
+    <div class="card-head compact"><div><span class="kicker">SKILLS</span><h3>What should it learn?</h3></div></div>
+    <div class="scope-grid" id="newScopeGrid"></div>
+
+    <label class="online-check modal-online"><input type="checkbox" id="onlineToggle"> Auto-fetch fresh web/HF examples (when online)</label>
+
+    <div class="starter-row">
+      <button class="link" id="loadStarterBtn" type="button">Load Built-in Starter Dataset</button>
+      <span class="hint">or add your own text below</span>
+    </div>
+
+    <details class="custom-data modal-custom">
+      <summary>Custom text / upload</summary>
+      <div class="dropzone" id="newDropzone">
+        <input type="file" id="newFileInput" accept=".txt,.md,.jsonl" multiple hidden>
+        <b>Drop .txt, .md or .jsonl</b>
+        <span>or <button class="link" id="newBrowseBtn" type="button">browse files</button></span>
+      </div>
+      <textarea id="newCustomText" placeholder="Optional: paste your own training text here…" spellcheck="false"></textarea>
+      <div class="file-tags" id="newFileTags"></div>
+    </details>
+
+    <label class="field">Pace
+      <select id="newMode">
+        <option value="continuous">Continuous · train until I pause</option>
+        <option value="warmup">Quick Warmup · 500 steps</option>
+        <option value="skill">Skill Pass · 5,000 steps</option>
+        <option value="deep">Deep Run · 25,000 steps</option>
+        <option value="target_loss">Target loss</option>
+      </select>
+    </label>
+    <label class="field" id="newLossWrap" hidden>Target loss<input id="newTargetLoss" type="number" value="1.8" min="0.1" step="0.1"></label>
+
+    <button class="btn primary big create-btn" id="createBtn" type="button">
+      <span class="btn-label">Create &amp; Start Training</span>
+      <span class="spinner" hidden></span>
+    </button>
+    <p class="tiny-note">Everything stays on this device. The engine writes a flat <code>.arkmodel</code> and streams it from disk.</p>
+  </div>
+</div>
+
+<!-- ========================= EXPAND MODAL ========================= -->
+<div class="modal" id="expandModal" hidden>
+  <div class="modal-card narrow">
+    <button class="modal-close" id="closeExpand" type="button" aria-label="Close">×</button>
+    <span class="kicker">SPACE UNFOLDING</span>
+    <h2>Expand the target size</h2>
+    <p class="modal-lede">ArkForge keeps every trained weight. It only increases the fold-loop depth, so the model gets more virtual capacity without starting over.</p>
+    <div class="preview-card compact">
+      <div class="preview-facts">
+        <div><span>Current virtual</span><b id="expandCurrent">—</b></div>
+        <div><span>Physical weights</span><b id="expandPhysical">—</b></div>
+        <div><span>Maximum possible</span><b id="expandMax">—</b></div>
+        <div><span>New fold depth</span><b id="expandLoops">—</b></div>
+      </div>
+    </div>
+    <label class="field">New target size<input id="expandInput" value="2B" spellcheck="false"></label>
+    <input type="range" id="expandSlider" min="0" max="1000" value="0" step="1">
+    <button class="btn primary big" id="doExpandBtn" type="button">Expand capacity</button>
+    <p class="tiny-note" id="expandNote">Pause training before expanding.</p>
+  </div>
+</div>
 
 <div id="toast" class="toast"></div>
 <script src="/app.js"></script>

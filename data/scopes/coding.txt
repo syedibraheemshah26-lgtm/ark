@@ -1,0 +1,354 @@
+### Instruction
+Write a Python function that returns the two largest numbers in a list without sorting the whole list.
+
+### Response
+```python
+def two_largest(nums):
+    if len(nums) < 2:
+        raise ValueError("need at least two numbers")
+    first = second = float("-inf")
+    for n in nums:
+        if n > first:
+            second, first = first, n
+        elif n > second:
+            second = n
+    return first, second
+```
+This keeps O(n) time and O(1) extra space. The comparison order matters: update `second` before `first`.
+
+### Instruction
+Explain why this C loop can read past the end of the buffer and fix it.
+
+```c
+char buf[16];
+for (int i = 0; i <= 16; i++) buf[i] = 0;
+```
+
+### Response
+The condition `i <= 16` writes indices 0 through 16. A 16-byte buffer only has indices 0 through 15. Use `i < 16`. Prefer `sizeof buf` so the bound follows the array:
+```c
+char buf[16];
+for (size_t i = 0; i < sizeof buf; i++) buf[i] = 0;
+```
+
+### Instruction
+Write a JavaScript function that debounces another function by 250 ms.
+
+### Response
+```javascript
+function debounce(fn, wait = 250) {
+  let timer = null;
+  return function debounced(...args) {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(this, args), wait);
+  };
+}
+```
+Each call resets the timer. The returned function keeps the original `this` and arguments.
+
+### Instruction
+Given an array of integers, return indices of the two numbers that add up to a target. Aim for O(n).
+
+### Response
+```python
+def two_sum(nums, target):
+    seen = {}
+    for i, n in enumerate(nums):
+        need = target - n
+        if need in seen:
+            return [seen[need], i]
+        seen[n] = i
+    return []
+```
+The hash map stores each value's index. One pass, O(n) time, O(n) space.
+
+### Instruction
+What is the difference between a process and a thread?
+
+### Response
+A process has its own virtual address space, file descriptors, and credentials. A thread is a schedulable execution path inside a process and shares the process address space and open files. Threads are cheaper to create and switch, but need synchronization because they share memory. Processes are isolated, so a crash in one usually does not corrupt another.
+
+### Instruction
+Write a SQL query that returns the top 3 departments by average salary, excluding departments with fewer than 5 employees.
+
+### Response
+```sql
+SELECT department_id, AVG(salary) AS avg_salary
+FROM employees
+GROUP BY department_id
+HAVING COUNT(*) >= 5
+ORDER BY avg_salary DESC
+LIMIT 3;
+```
+`WHERE` filters rows before grouping; `HAVING` filters groups after aggregation.
+
+### Instruction
+Implement binary search in C and explain the overflow-safe midpoint.
+
+### Response
+```c
+int bsearch_int(const int *a, int n, int target) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (a[mid] == target) return mid;
+        if (a[mid] < target) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+```
+`lo + (hi - lo) / 2` avoids `(lo + hi)` overflowing when both indices are large. The loop is inclusive, so `hi = mid - 1` and `lo = mid + 1`.
+
+### Instruction
+Find the bug: this Python code should remove duplicates from a list but changes the list while iterating.
+
+```python
+def dedupe(items):
+    for x in items:
+        if items.count(x) > 1:
+            items.remove(x)
+    return items
+```
+
+### Response
+Removing from a list while iterating skips elements and is O(n^2) because `count` and `remove` scan the list. Use a seen set and build a new list:
+```python
+def dedupe(items):
+    seen = set()
+    out = []
+    for x in items:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+```
+This preserves order and runs in O(n) average time.
+
+### Instruction
+Write a recursive function to compute the nth Fibonacci number with memoization.
+
+### Response
+```python
+from functools import lru_cache
+
+@lru_cache(maxsize=None)
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+```
+Memoization turns the exponential naive recursion into O(n) time and O(n) stack/cache space.
+
+### Instruction
+Explain how a hash table handles collisions with chaining.
+
+### Response
+A hash table maps a key to a bucket with `hash(key) % capacity`. Different keys can land in the same bucket. With chaining, each bucket holds a small list (or tree) of entries. Lookup hashes the key, scans that bucket, and compares keys for equality. Average lookup is O(1) with a good hash and load factor; worst case is O(n) if every key collides. Resize when the load factor crosses a threshold.
+
+### Instruction
+Write a JavaScript `fetch` wrapper with a timeout using `AbortController`.
+
+### Response
+```javascript
+async function fetchWithTimeout(url, options = {}, ms = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+```
+The `finally` block always clears the timer, including when the request throws or aborts.
+
+### Instruction
+Given a string, write a function that returns the first non-repeating character.
+
+### Response
+```python
+from collections import Counter
+
+def first_unique(s):
+    counts = Counter(s)
+    for ch in s:
+        if counts[ch] == 1:
+            return ch
+    return None
+```
+Two passes: count characters, then scan in original order. O(n) time and O(k) space for k distinct characters.
+
+### Instruction
+What does `const` mean in C compared with JavaScript?
+
+### Response
+In C, `const` is a promise that the program will not modify an object through that pointer or lvalue. It is enforced at compile time and can be cast away, though doing so and writing is undefined if the object is truly read-only. In JavaScript, `const` prevents reassignment of the binding, but the referenced object is still mutable: `const a = []; a.push(1)` is allowed.
+
+### Instruction
+Write a Python context manager that times a block of code.
+
+### Response
+```python
+import time
+from contextlib import contextmanager
+
+@contextmanager
+def timer(label="block"):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - start
+        print(f"{label}: {elapsed:.3f}s")
+```
+Use it as `with timer("load"): ...`. The `finally` ensures the time is printed even if the block raises.
+
+### Instruction
+Implement a ring buffer in C with a fixed capacity.
+
+### Response
+```c
+typedef struct {
+    int *data;
+    size_t cap, head, len;
+} ring_t;
+
+int ring_push(ring_t *r, int value) {
+    if (r->len == r->cap) return -1;
+    r->data[(r->head + r->len) % r->cap] = value;
+    r->len++;
+    return 0;
+}
+
+int ring_pop(ring_t *r, int *out) {
+    if (r->len == 0) return -1;
+    *out = r->data[r->head];
+    r->head = (r->head + 1) % r->cap;
+    r->len--;
+    return 0;
+}
+```
+The modulo wraps indices. `head` is the oldest element; `len` distinguishes empty from full.
+
+### Instruction
+Explain the time complexity of quicksort and when it degrades.
+
+### Response
+Quicksort partitions around a pivot, then recursively sorts the two sides. Average time is O(n log n) when partitions are reasonably balanced. Worst case is O(n^2) when the pivot is always the smallest or largest element, such as sorted input with a first-element pivot. Randomized pivots or median-of-three make the worst case unlikely. Space is O(log n) for recursion on average.
+
+### Instruction
+Write a function that validates a JSON tool call and returns a friendly error.
+
+### Response
+```python
+import json
+
+def parse_tool_call(raw):
+    try:
+        call = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return None, f"Invalid JSON at line {e.lineno}, column {e.colno}: {e.msg}"
+    if not isinstance(call, dict):
+        return None, "Tool call must be a JSON object."
+    name = call.get("name")
+    args = call.get("arguments", {})
+    if not isinstance(name, str) or not name:
+        return None, "Missing tool name."
+    if not isinstance(args, dict):
+        return None, "arguments must be an object."
+    return {"name": name, "arguments": args}, None
+```
+Validate shape before using values. Return errors instead of raising so the agent loop can recover.
+
+### Instruction
+Write a CSS selector for buttons inside a navigation that are not disabled.
+
+### Response
+```css
+nav button:not(:disabled) {
+  cursor: pointer;
+}
+```
+`:not()` takes a simple selector. This targets enabled buttons only and leaves disabled buttons with the default cursor.
+
+### Instruction
+Given a list of intervals, merge overlapping intervals.
+
+### Response
+```python
+def merge(intervals):
+    if not intervals:
+        return []
+    intervals = sorted(intervals, key=lambda x: x[0])
+    out = [list(intervals[0])]
+    for start, end in intervals[1:]:
+        if start <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], end)
+        else:
+            out.append([start, end])
+    return out
+```
+Sort by start, then extend the last interval when the next one overlaps. O(n log n) time.
+
+### Instruction
+What is a memory leak in a long-running C service and how do you find one?
+
+### Response
+A memory leak is heap memory that is allocated and never freed, so RSS grows over time. Find one with sanitizers (`-fsanitize=address,leak`), Valgrind, or heap profiling. Reproduce a slow request loop, snapshot allocations, and look for growth tied to a code path. Fix by pairing every allocation with a free on all exits, using cleanup labels, and owning buffers in one place.
+
+### Instruction
+Write a Python generator that yields batches from a list.
+
+### Response
+```python
+def batches(items, size):
+    if size < 1:
+        raise ValueError("size must be positive")
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+```
+Generators are lazy: each batch is produced when requested. Use `list(batches(data, 32))` to materialize them.
+
+### Instruction
+Explain the difference between `==` and `is` in Python.
+
+### Response
+`==` calls `__eq__` and compares values. `is` compares object identity, meaning both names refer to the same object. Use `is` for `None`, `True`, `False`, and sentinels. Use `==` for numbers, strings, lists, and other values. Small integers and interned strings may be identical by accident, so do not rely on `is` for value comparison.
+
+### Instruction
+Write a function that retries an operation with exponential backoff.
+
+### Response
+```python
+import time
+
+def retry(fn, attempts=5, base=0.2):
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception:
+            if i == attempts - 1:
+                raise
+            time.sleep(base * (2 ** i))
+```
+The delay grows 0.2, 0.4, 0.8, ... seconds. Add jitter in production to avoid synchronized retries. Only retry transient errors.
+
+### Instruction
+Given a binary tree, write an iterative in-order traversal.
+
+### Response
+```python
+def inorder(root):
+    out, stack = [], []
+    node = root
+    while node or stack:
+        while node:
+            stack.append(node)
+            node = node.left
+        node = stack.pop()
+        out.append(node.val)
+        node = node.right
+    return out
+```
+The stack replaces recursion. Each node is pushed and popped once, so time is O(n) and space is O(h).

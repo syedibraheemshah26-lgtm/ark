@@ -23,10 +23,11 @@ The installer detects Linux, macOS, WSL/MSYS2, or Android Termux, installs missi
 
 In the dashboard:
 
-1. Pick **Instant Demo** (or Pocket Phone / Potato Laptop / Deep Folded).
-2. Press **Create & Start Training**.
-3. Watch loss, perplexity, throughput, RAM, disk streaming, KV retention, and folded depth update live.
-4. Open **Playground** to chat and flip on **Live Ark X-Ray** to see which prompt tokens were kept in the exact KV cache versus folded into the recurrent state.
+1. Click **+ New Model**. Pick a target size with the chips or slider (1 M → 10 B, or type any size).
+2. Select **training scopes**: Reasoning & Logic, Coding & Algorithms, UI/UX & Web Design, 3D Web & Shaders, Agentic Tool-Use, and General Knowledge. Each scope has a bundled offline corpus; optional **Auto-fetch fresh examples** pulls public Hugging Face rows when the network is available.
+3. Choose a **pace** — Continuous until you pause, Quick Warmup (500 steps), Skill Pass (5,000), Deep Run (25,000), or Target loss — then press **Create & Start Training**.
+4. Watch the shared progress bar, ETA, per-scope step counts, loss/perplexity, throughput, RAM, disk streaming, KV retention, and unfolded depth update live in **Advanced Telemetry**.
+5. Open **Chat & X-Ray** to chat with any model, even while it trains. The sidebar keeps every model one click away; the **Live Ark X-Ray** colors each prompt token as kept in the exact KV cache (`r_t = 1`) or folded into the recurrent state (`r_t = 0`).
 
 ### Android / Termux
 
@@ -78,18 +79,36 @@ arkforge --help
 
 ---
 
-## Presets
+## Target sizing
 
-| Preset | Virtual params | Disk | Target engine RAM | What it is |
-|---|---:|---:|---:|---|
-| **Instant Demo** | ~1 M | ~1 MB | < 20 MB | Tiny FP32 model, character tokenizer, loss visibly drops in seconds |
-| **Pocket Phone** | ~500 M | ~36 MB | < 80 MB | 11 physical layers, 3× folded, 1.58-bit ternary |
-| **Potato Laptop** | ~2 B | ~107 MB | < 150 MB | 15 physical layers, 4× folded |
-| **Deep Folded** | ~10 B | ~251 MB | < 220 MB | 20 physical layers, 8× folded |
+You choose the **virtual parameter target**; ArkForge solves for the physical shape, fold depth, quantization, and tokenizer.
 
-“Virtual” params = physical params × loop count. Only physical weights live on disk. The dashboard shows the exact numbers for every model you create.
+| Target | Example shape | Virtual params | Disk | Estimated engine RAM |
+|---|---|---:|---:|---:|
+| **Instant Demo · 1 M** | d96 · 2 layers · 4× folded · FP32 · char tokenizer | ~0.91 M | ~0.9 MB | ~31 MB |
+| **50 M** | d512 · 6 layers · 2× folded · ternary | ~50 M | ~5 MB | ~39 MB |
+| **500 M** | d1536 · 6 layers · 3× folded · ternary | ~509 M | ~35 MB | ~57 MB |
+| **2 B** | d2048 · 8 layers · 4× folded · ternary | ~1.98 B | ~102 MB | ~68 MB |
+| **10 B** | d2048 · 20 layers · 8× folded · ternary | ~9.81 B | ~251 MB | ~76 MB |
 
-> **Honest note:** MeZO is sample-inefficient. Instant Demo is the fast way to see the loop work: it uses a character tokenizer and 300 steps, so the loss drops visibly, but 300 steps on a 9 KB corpus only teaches spelling and local rhythm, not reasoning. The large presets are real, streamable models, but training them on a CPU is slow: expect seconds to minutes per step at 256-token context. Quantized presets use coarse sign updates on packed codes; the FP32 Instant Demo uses smooth MeZO updates.
+“Virtual” params = physical params × loop count. Only physical weights live on disk. The dashboard preview shows the exact disk size, RAM estimate, shape, and the maximum size the physical weights can expand to (up to 64 fold-loops).
+
+### Training scopes
+
+The dashboard ships six bundled offline corpora in `data/scopes/`:
+
+| Scope | What it trains |
+|---|---|
+| **Reasoning & Logic** | step-by-step deduction, arithmetic, chain-of-thought |
+| **Coding & Algorithms** | Python, C, JavaScript, clean functions, debugging |
+| **UI/UX & Web Design** | semantic HTML, modern CSS, layouts, accessibility |
+| **3D Web & Shaders** | Three.js, WebGL, spatial math, CSS 3D transforms |
+| **Agentic Tool-Use** | planning, JSON tool calls, multi-step task decomposition |
+| **General Knowledge** | clear writing, explanations, reading comprehension |
+
+Scopes can be changed after creation while training is paused. The tokenizer and `tokens.bin` are rebuilt automatically, and per-scope step/token counts are preserved. If **Auto-fetch fresh examples** is enabled and the machine is online, ArkForge appends a small stream of public Hugging Face rows for the selected scopes; otherwise it stays fully offline.
+
+> **Honest note:** MeZO is sample-inefficient. Instant Demo is the fast way to see the loop work: it uses a character tokenizer and a small FP32 model, so the loss drops visibly in seconds, but it only learns spelling and local rhythm. Large models are real, streamable `.arkmodel` files, but CPU training is slow: expect seconds to minutes per step at 256-token context. Quantized models use coarse sign updates on packed codes; FP32 Instant Demo uses smooth MeZO updates.
 
 ---
 
@@ -157,13 +176,16 @@ ark/
 │   └── main.c              # CLI + JSONL IPC bridge
 ├── server/
 │   ├── app.py              # stdlib HTTP + SSE server and process manager
+│   ├── datasets.py         # scope registry + offline/online dataset builder
+│   ├── sizing.py           # target params → d_model / layers / loops / quant
 │   └── tokenizer.py        # byte/BPE tokenizer trainer + dataset chunker
 ├── web/
-│   ├── index.html          # dashboard
+│   ├── index.html          # chat-style model sidebar, train, chat, telemetry
 │   ├── style.css           # responsive dark UI
-│   └── app.js              # SSE charts, controls, X-Ray visualizer
+│   └── app.js              # SSE charts, scopes, custom sizing, X-Ray
 ├── data/
-│   └── starter_corpus.txt  # bundled zero-setup dataset
+│   ├── starter_corpus.txt  # bundled zero-setup dataset
+│   └── scopes/             # bundled offline corpora for six training scopes
 ├── tests/
 │   └── smoke_test.py       # end-to-end create → train → verify → generate
 └── docs/
@@ -177,15 +199,21 @@ ark/
 The C engine speaks JSONL so the Python server (or any other tool) can drive it.
 
 ```bash
-# create
-./bin/arkforge-core create --out model.arkmodel --preset tiny --vocab 512
+# create a custom shape (the dashboard does this for you)
+./bin/arkforge-core create --out model.arkmodel --vocab 2048 \
+  --d-model 1536 --heads 16 --kv-heads 4 --ff 4608 --layers 6 --loops 3
 
-# inspect
+# inspect (prints physical/virtual params, fold capacity, quant, counters)
 ./bin/arkforge-core info --model model.arkmodel
+
+# expand virtual capacity without touching weights
+./bin/arkforge-core expand --model model.arkmodel --loops 8
 
 # train (emits one JSON object per line on stdout)
 ./bin/arkforge-core train --model model.arkmodel --tokens tokens.bin \
-  --steps 200 --batch 1 --ctx 256 --loops 1 --lr 0.02
+  --steps 200 --batch 1 --ctx 256 --loops 1 --lr 0.02 \
+  --max-loops 8 --stage-steps 100 --start-step 0 \
+  --pause-flag pause.flag --stop-flag stop.flag
 
 # generate (prompt is a comma-separated token-id list)
 ./bin/arkforge-core generate --model model.arkmodel \
@@ -199,11 +227,17 @@ The C engine speaks JSONL so the Python server (or any other tool) can drive it.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | server + core status |
-| GET | `/api/presets` | preset metadata |
+| GET | `/api/scopes` | six scope definitions + offline corpus paths |
+| GET/POST | `/api/estimate` | solve a target param count into a shape |
 | GET | `/api/models` | model zoo |
-| POST | `/api/models/create` | create from `{name, preset, text, custom}` |
-| POST | `/api/train/start` | `{id, steps, ctx, loops, batch, lr, curriculum}` |
-| POST | `/api/train/pause` / `resume` / `stop` | process control |
+| GET | `/api/models/<id>` | model metadata |
+| GET | `/api/models/<id>/progress` | compact training progress + per-scope counters |
+| POST | `/api/models/create` | `{name, target_params, scopes, text, online, vocab}` or legacy `{preset}` |
+| POST | `/api/models/<id>/scopes` | rebuild `tokens.bin` for new scopes |
+| POST | `/api/models/<id>/expand` | `{target_params}` → more fold loops |
+| POST | `/api/models/<id>/rename` | `{name}` |
+| POST | `/api/train/start` | `{id, mode, loops, ctx, target_loss}`; modes: `continuous`, `warmup`, `skill`, `deep`, `target_loss` |
+| POST | `/api/train/pause` / `resume` / `stop` | pause/resume/stop without losing weights |
 | POST | `/api/chat` | `{id, prompt, max_tokens, temperature, top_k}` |
 | GET | `/api/events` | Server-Sent Events telemetry |
 | GET | `/api/models/<id>/download` | export `.arkmodel` |
@@ -266,9 +300,11 @@ That is the trade: far less memory and no CUDA, in exchange for more I/O and slo
 
 - This is a research/education playground, not a production LLM.
 - MeZO needs many steps; the Instant Demo shows the mechanics quickly, not GPT-quality text.
-- The big presets are real on-disk models, but CPU training is I/O-bound and slow.
+- The big targets are real on-disk models, but CPU training is I/O-bound and slow.
 - Quantized training updates packed codes with sign-SGD; FP32 models use smooth MeZO.
-- Pause uses `SIGSTOP` and is POSIX-only. Stop flushes the model and exits cleanly.
+- Pause is cooperative: the engine checks a pause flag after each step, so the current step finishes and the file stays valid. Stop flushes the model and exits cleanly. Both work on POSIX and Windows.
+- Online dataset fetching is best-effort. If the network or Hugging Face is unavailable, ArkForge silently falls back to the bundled offline corpus.
+- The 1 M Instant Demo is deliberately tiny and character-level. It is a mechanics demo, not a chatbot.
 
 ---
 

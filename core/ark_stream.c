@@ -1,3 +1,7 @@
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #define _POSIX_C_SOURCE 200809L
 
 #include "ark_core.h"
@@ -142,7 +146,10 @@ int ark_model_open(ark_model_t *m, const char *path, int writable)
     m->fd = open(path, flags);
     if (m->fd < 0) return -7;
     int prot = PROT_READ | (writable ? PROT_WRITE : 0);
-    void *p = mmap(NULL, m->map_size, prot, MAP_SHARED, m->fd, 0);
+    /* Read-only inference uses a private mapping so MADV_DONTNEED can
+     * evict streamed tiles from RSS; training keeps MAP_SHARED to persist. */
+    int mflags = writable ? MAP_SHARED : MAP_PRIVATE;
+    void *p = mmap(NULL, m->map_size, prot, mflags, m->fd, 0);
     if (p == MAP_FAILED) {
         close(m->fd);
         m->fd = -1;
@@ -173,6 +180,7 @@ void ark_model_close(ark_model_t *m)
     m->mm_buf[0] = m->mm_buf[1] = NULL;
     m->mm_cap = 0;
     if (!m->map) return;
+    if (m->writable) memcpy(m->map, &m->hdr, sizeof(m->hdr));
 #if defined(ARK_HAVE_MMAP)
     if (m->writable) msync(m->map, m->map_size, MS_SYNC);
     munmap(m->map, m->map_size);
@@ -194,8 +202,15 @@ void ark_model_close(ark_model_t *m)
 int ark_model_flush(ark_model_t *m)
 {
     if (!m || !m->map) return -1;
+    if (m->writable) memcpy(m->map, &m->hdr, sizeof(m->hdr));
 #if defined(ARK_HAVE_MMAP)
-    if (m->writable) return msync(m->map, m->map_size, MS_SYNC) == 0 ? 0 : -1;
+    /* Only the header changes per step; syncing the whole multi-hundred-MB
+     * mapping would turn every MeZO step into a full-file writeback. */
+    if (m->writable) {
+        size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+        if (pg == 0) pg = 4096;
+        return msync(m->map, pg, MS_SYNC) == 0 ? 0 : -1;
+    }
 #endif
     return 0;
 }
@@ -259,11 +274,12 @@ static int build_tensor_spec(ark_header_t *h, ark_tensor_entry_t *e)
                     : (h->quant == ARK_Q_INT4 ? ARK_Q_INT4 : ARK_Q_TERNARY);
     uint32_t ioq = (h->flags & (ARK_FLAG_FP32_IO | ARK_FLAG_FP32_ALL)) ? ARK_Q_FP32 : bulk;
 
+    uint32_t loop_cap = h->reserved[0] ? h->reserved[0] : h->n_loops_max;
     if (add_tensor(h, e, &n, "tok_emb", h->vocab_size, d, ioq) < 0) return -1;
     if (add_tensor(h, e, &n, "lm_head", h->vocab_size, d, ioq) < 0) return -1;
     if (add_tensor(h, e, &n, "final_norm", d, 1, ARK_Q_FP32) < 0) return -1;
-    if (add_tensor(h, e, &n, "step_emb", h->n_loops_max, d, ARK_Q_FP32) < 0) return -1;
-    if (add_tensor(h, e, &n, "step_gate", h->n_loops_max, d, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "step_emb", loop_cap, d, ARK_Q_FP32) < 0) return -1;
+    if (add_tensor(h, e, &n, "step_gate", loop_cap, d, ARK_Q_FP32) < 0) return -1;
 
     for (uint32_t l = 0; l < h->n_phys_layers; ++l) {
         char nm[ARK_NAME_LEN];
@@ -385,6 +401,8 @@ int ark_model_create(const char *path, ark_header_t *hdr, int verbose)
     if (hdr->kl_weight <= 0.0f) hdr->kl_weight = 0.05f;
     if (hdr->budget_lambda <= 0.0f) hdr->budget_lambda = 0.1f;
     if (hdr->n_loops_max == 0) hdr->n_loops_max = 1;
+    if (hdr->reserved[0] < hdr->n_loops_max) hdr->reserved[0] = 64;
+    if (hdr->reserved[0] < hdr->n_loops_max) hdr->reserved[0] = hdr->n_loops_max;
     if (hdr->max_seq == 0) hdr->max_seq = 2048;
     hdr->cur_loops = 1;
     hdr->cur_ctx = 256;

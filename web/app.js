@@ -1,4 +1,4 @@
-/* ArkForge dashboard — zero dependencies. */
+/* ArkForge dashboard — zero dependencies, offline-first. */
 (() => {
   "use strict";
 
@@ -7,17 +7,22 @@
   const NS = "http://www.w3.org/2000/svg";
 
   const S = {
-    presets: [],
     models: [],
-    selectedPreset: "tiny",
-    runModel: null,
-    runName: "",
-    targetSteps: 80,
-    filter: "all",
+    scopes: [],
+    selectedId: null,
+    selected: null,
+    selectedScopes: [],
+    scopeDirty: false,
+    ws: "train",
     series: { step: [], loss: [], speed: [], ram: [], disk: [], ret: [] },
     lastChat: null,
-    health: null,
     busy: false,
+    newTarget: 1_000_000,
+    newScopes: ["general"],
+    estimate: null,
+    health: null,
+    lastStep: 0,
+    startLoss: null,
   };
 
   // ---------------------------------------------------------------- utils
@@ -41,19 +46,32 @@
   }
   function fmtTime(s) {
     s = Number(s) || 0;
+    if (s >= 86400) return (s / 86400).toFixed(1) + "d";
     if (s >= 3600) return (s / 3600).toFixed(1) + "h";
     if (s >= 60) return (s / 60).toFixed(1) + "m";
-    return s.toFixed(s < 10 ? 2 : 0) + "s";
+    return s.toFixed(s < 10 ? 1 : 0) + "s";
   }
-  function fmtPct(x) {
-    return (100 * (Number(x) || 0)).toFixed(1) + "%";
+  function fmtPct(x) { return (100 * (Number(x) || 0)).toFixed(1) + "%"; }
+  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+
+  function parseSize(v) {
+    const s = String(v ?? "").trim().toLowerCase().replace(/,/g, "").replace(/_/g, "");
+    const m = s.match(/^([0-9]*\.?[0-9]+)\s*([kmbt]?)$/);
+    if (!m) return 500_000_000;
+    const mult = { "": 1, k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[m[2]];
+    return Math.max(500_000, Math.min(20_000_000_000, Math.round(parseFloat(m[1]) * mult)));
+  }
+  function sliderToParams(v) {
+    const min = Math.log10(1e6), max = Math.log10(2e10);
+    return Math.round(10 ** (min + (max - min) * (Number(v) / 1000)));
+  }
+  function paramsToSlider(n) {
+    const min = Math.log10(1e6), max = Math.log10(2e10);
+    return Math.round(1000 * ((Math.log10(Math.max(1e6, n)) - min) / (max - min)));
   }
 
   async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
-      ...opts,
-    });
+    const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
     let data = {};
     try { data = await res.json(); } catch (_) {}
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -66,144 +84,570 @@
     el.textContent = msg;
     el.className = "toast show " + kind;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = "toast " + kind; }, 3400);
+    toastTimer = setTimeout(() => { el.className = "toast " + kind; }, 3600);
+  }
+
+  function scopeLabel(id) {
+    const s = S.scopes.find((x) => x.id === id);
+    return s ? s.label : id;
+  }
+  function statusClass(st) {
+    if (st === "pausing" || st === "stopping") return st;
+    if (st === "training") return "training";
+    if (st === "paused") return "paused";
+    if (st === "failed") return "failed";
+    if (st === "completed" || st === "ready") return "completed";
+    return "";
+  }
+  function statusText(st) {
+    if (st === "pausing") return "pausing…";
+    if (st === "stopping") return "stopping…";
+    return st || "ready";
   }
 
   // ---------------------------------------------------------------- tabs
-  function switchTab(name) {
-    $$(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
-    if (name === "chat") updateModelSelect();
-    if (name === "models") renderModels();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+  function switchWs(name) {
+    S.ws = name;
+    $$("#wsTabs button").forEach((b) => b.classList.toggle("active", b.dataset.ws === name));
+    $$(".ws-panel").forEach((p) => p.classList.toggle("active", p.id === "ws-" + name));
+    if (name === "telemetry") redrawCharts();
   }
-  $$(".tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
-  document.addEventListener("click", (e) => {
-    const g = e.target.closest("[data-goto]");
-    if (g) switchTab(g.dataset.goto);
+  $("#wsTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-ws]");
+    if (b) switchWs(b.dataset.ws);
   });
 
-  // ---------------------------------------------------------------- presets
-  function renderPresets() {
-    const wrap = $("#presets");
-    wrap.innerHTML = S.presets.map((p) => `
-      <label class="preset ${p.id === S.selectedPreset ? "selected" : ""}" data-id="${esc(p.id)}">
-        <input type="radio" name="preset" value="${esc(p.id)}" ${p.id === S.selectedPreset ? "checked" : ""}>
-        <div class="preset-top"><span class="preset-name">${esc(p.label)}</span><span class="preset-size">${esc(p.virtual)}</span></div>
-        <p>${esc(p.blurb)}</p>
-        <div class="preset-specs"><span>${esc(p.disk)} disk</span><span>${esc(p.ram)} RAM</span><span>${esc(p.core)}</span></div>
-      </label>`).join("");
-    $$(".preset", wrap).forEach((el) =>
-      el.addEventListener("click", () => selectPreset(el.dataset.id))
-    );
+  // ---------------------------------------------------------------- sidebar
+  function renderSidebar() {
+    $("#modelCount").textContent = S.models.length;
+    const list = $("#modelList");
+    if (!S.models.length) {
+      list.innerHTML = `<div class="side-empty">No models yet.<br><span>Create one to get started.</span></div>`;
+      return;
+    }
+    list.innerHTML = S.models.map((m) => {
+      const st = m.status || "ready";
+      const active = m.id === S.selectedId ? " active" : "";
+      const scopes = (m.scopes || []).slice(0, 2).map(scopeLabel).join(" + ") || "general";
+      return `
+      <div class="model-item${active}" data-id="${esc(m.id)}" role="button" tabindex="0">
+        <span class="status-dot ${statusClass(st)}"></span>
+        <span>
+          <span class="m-name">${esc(m.name)}</span>
+          <span class="m-sub">${esc(statusText(st))} · ${esc(scopes)}</span>
+        </span>
+        <span class="m-badge">${esc(m.target_label || fmtNum(m.virtual_params))}</span>
+        <button class="m-menu" type="button" aria-label="Model actions">⋯</button>
+        <div class="menu-pop" hidden>
+          <button type="button" data-act="rename">Rename</button>
+          <a data-act="export" href="/api/models/${encodeURIComponent(m.id)}/download">Export .arkmodel</a>
+          <button type="button" data-act="delete" class="danger">Delete</button>
+        </div>
+      </div>`;
+    }).join("");
   }
 
-  function selectPreset(id) {
-    S.selectedPreset = id;
-    renderPresets();
-    const p = S.presets.find((x) => x.id === id);
-    if (!p) return;
-    $("#tSteps").value = p.steps;
-    $("#tCtx").value = p.ctx;
-    $("#tLoops").value = p.loops;
-    $("#tBatch").value = p.batch;
-    $("#tLr").value = p.lr;
-    $("#tStage").value = p.stage_steps;
-    $("#tCurriculum").checked = !!p.curriculum;
-    $("#modelName").placeholder = p.label + " #" + (1 + (S.models.length % 99));
-  }
-
-  // ---------------------------------------------------------------- dataset
-  function updateCharCount() {
-    const n = $("#datasetText").value.length;
-    $("#charCount").textContent = `${fmtNum(n)} chars`;
-  }
-  $("#datasetText").addEventListener("input", updateCharCount);
-
-  async function loadStarter() {
-    try {
-      const res = await api("/api/dataset/load-starter", { method: "POST", body: "{}" });
-      $("#datasetText").value = res.text || "";
-      updateCharCount();
-      $("#fileTags").innerHTML = `<span>starter corpus</span>`;
-      toast("Starter corpus loaded", "ok");
-    } catch (e) { toast(e.message, "error"); }
-  }
-  $("#starterBtn").addEventListener("click", loadStarter);
-  $("#clearDataBtn").addEventListener("click", () => {
-    $("#datasetText").value = "";
-    $("#fileTags").innerHTML = "";
-    updateCharCount();
-  });
-
-  const dropzone = $("#dropzone");
-  const fileInput = $("#fileInput");
-  $("#browseBtn").addEventListener("click", () => fileInput.click());
-  dropzone.addEventListener("click", (e) => { if (e.target === dropzone || e.target.closest(".drop-icon")) fileInput.click(); });
-  ["dragenter", "dragover"].forEach((ev) => dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.add("drag"); }));
-  ["dragleave", "drop"].forEach((ev) => dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.remove("drag"); }));
-  dropzone.addEventListener("drop", (e) => readFiles(e.dataTransfer.files));
-  fileInput.addEventListener("change", () => readFiles(fileInput.files));
-
-  function readFiles(files) {
-    const arr = Array.from(files || []);
-    if (!arr.length) return;
-    let pending = arr.length;
-    const parts = [];
-    const tags = [];
-    arr.forEach((f) => {
-      const r = new FileReader();
-      r.onload = () => {
-        parts.push(String(r.result || ""));
-        tags.push(`<span>${esc(f.name)}</span>`);
-        if (--pending === 0) {
-          const cur = $("#datasetText").value.trim();
-          $("#datasetText").value = (cur ? cur + "\n\n" : "") + parts.join("\n\n");
-          $("#fileTags").innerHTML = tags.join("");
-          updateCharCount();
-          toast(`${arr.length} file${arr.length > 1 ? "s" : ""} loaded`, "ok");
-        }
-      };
-      r.onerror = () => { if (--pending === 0) toast("Could not read file", "error"); };
-      r.readAsText(f);
+  function updateSidebarLive() {
+    $$("#modelList .model-item").forEach((el) => {
+      const m = S.models.find((x) => x.id === el.dataset.id);
+      if (!m) return;
+      const dot = $(".status-dot", el);
+      if (dot) dot.className = "status-dot " + statusClass(m.status);
+      const sub = $(".m-sub", el);
+      if (sub) sub.textContent = `${statusText(m.status)} · ${fmtNum(m.steps || 0)} steps`;
     });
   }
 
-  // ---------------------------------------------------------------- create
-  async function createAndTrain() {
-    if (S.busy) return;
-    const name = $("#modelName").value.trim() || "Folded model";
-    const text = $("#datasetText").value;
-    const customOpen = $("#customBox").open;
-    const payload = { name, preset: S.selectedPreset, text };
-    if (customOpen) {
-      payload.custom = {
-        d_model: +$("#cD").value, heads: +$("#cH").value, kv_heads: +$("#cKV").value,
-        ff: +$("#cFF").value, layers: +$("#cL").value, loops: +$("#cK").value,
-        max_seq: +$("#cSeq").value, vocab: +$("#cVocab").value,
-      };
+  $("#modelList").addEventListener("click", async (e) => {
+    const menuBtn = e.target.closest(".m-menu");
+    if (menuBtn) {
+      e.stopPropagation();
+      const item = menuBtn.closest(".model-item");
+      const pop = $(".menu-pop", item);
+      $$(".menu-pop").forEach((p) => { if (p !== pop) p.hidden = true; });
+      pop.hidden = !pop.hidden;
+      return;
     }
-    const opts = {
-      steps: +$("#tSteps").value, ctx: +$("#tCtx").value, loops: +$("#tLoops").value,
-      batch: +$("#tBatch").value, lr: +$("#tLr").value, stage_steps: +$("#tStage").value,
-      curriculum: $("#tCurriculum").checked,
+    const act = e.target.closest("[data-act]");
+    if (act) {
+      e.stopPropagation();
+      const item = act.closest(".model-item");
+      const id = item.dataset.id;
+      const meta = S.models.find((m) => m.id === id);
+      if (act.dataset.act === "rename") {
+        const name = prompt("Rename model", meta ? meta.name : id);
+        if (name && name.trim()) {
+          try {
+            await api(`/api/models/${encodeURIComponent(id)}/rename`, { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+            await refreshModels();
+            toast("Model renamed", "ok");
+          } catch (err) { toast(err.message, "error"); }
+        }
+      } else if (act.dataset.act === "delete") {
+        if (!confirm(`Delete ${meta ? meta.name : id}? This removes the .arkmodel file.`)) return;
+        try {
+          await api(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+          if (S.selectedId === id) clearSelection();
+          await refreshModels();
+          toast("Model deleted");
+        } catch (err) { toast(err.message, "error"); }
+      }
+      $$(".menu-pop").forEach((p) => { p.hidden = true; });
+      return;
+    }
+    const item = e.target.closest(".model-item");
+    if (item) selectModel(item.dataset.id);
+  });
+  $("#modelList").addEventListener("keydown", (e) => {
+    const item = e.target.closest(".model-item");
+    if (item && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); selectModel(item.dataset.id); }
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".model-item")) $$(".menu-pop").forEach((p) => { p.hidden = true; });
+  });
+
+  // ---------------------------------------------------------------- selection
+  function clearSelection() {
+    S.selectedId = null;
+    S.selected = null;
+    S.selectedScopes = [];
+    S.scopeDirty = false;
+    S.lastChat = null;
+    renderSidebar();
+    renderAll(true);
+  }
+
+  async function selectModel(id) {
+    if (!id) return;
+    S.selectedId = id;
+    S.selected = S.models.find((m) => m.id === id) || null;
+    if (!S.selected) {
+      try { S.selected = await api(`/api/models/${encodeURIComponent(id)}`); } catch (_) { S.selected = null; }
+    }
+    S.selectedScopes = [...(S.selected?.scopes || [])];
+    S.scopeDirty = false;
+    S.lastChat = null;
+    S.lastStep = Number(S.selected?.steps || 0);
+    S.startLoss = S.selected?.start_loss ?? S.selected?.loss ?? null;
+    S.series = { step: [], loss: [], speed: [], ram: [], disk: [], ret: [] };
+    $("#sidebar").classList.remove("open");
+    renderSidebar();
+    renderAll(true);
+  }
+
+  function renderAll(full) {
+    const m = S.selected;
+    if (!m) {
+      $("#trainEmpty").hidden = false;
+      $("#trainWorkspace").hidden = true;
+      $("#chatEmpty").hidden = false;
+      $("#chatWorkspace").hidden = true;
+      $("#telemetryEmpty").hidden = false;
+      $("#telemetryWorkspace").hidden = true;
+      $("#wsName").textContent = "Choose a model";
+      $("#wsSub").textContent = "Create one, or pick a session from the sidebar.";
+      $("#wsStatus").textContent = "idle";
+      $("#wsStatus").className = "status-badge";
+      $("#exportBtn").hidden = true;
+      ["sumTarget", "sumDepth", "sumScopes", "sumRam", "sumProgress"].forEach((id) => { $("#" + id).textContent = "—"; });
+      return;
+    }
+    $("#trainEmpty").hidden = true;
+    $("#trainWorkspace").hidden = false;
+    $("#chatEmpty").hidden = true;
+    $("#chatWorkspace").hidden = false;
+    $("#telemetryEmpty").hidden = true;
+    $("#telemetryWorkspace").hidden = false;
+    $("#wsName").textContent = m.name || m.id;
+    $("#wsSub").textContent = `${fmtNum(m.virtual_params)} virtual · ${m.quant || "ternary"} · ${m.tokenizer_kind || "byte"} tokenizer`;
+    $("#wsStatus").textContent = statusText(m.status);
+    $("#wsStatus").className = "status-badge " + statusClass(m.status);
+    $("#exportBtn").hidden = false;
+    $("#exportBtn").href = `/api/models/${encodeURIComponent(m.id)}/download`;
+    renderSummary(m);
+    renderTrain(m, full);
+    renderChatMeta(m);
+    renderTelemetryMeta(m);
+  }
+
+  function renderSummary(m) {
+    $("#sumTarget").textContent = m.target_label || fmtNum(m.target_params || m.virtual_params);
+    $("#sumDepth").textContent = `${m.loops_max || 1}× folded`;
+    const scopes = (m.scopes || []).map(scopeLabel);
+    $("#sumScopes").textContent = scopes.length ? scopes.join(" + ") : "none";
+    const ram = m.last_ram_mb ? `${Number(m.last_ram_mb).toFixed(1)} MB` : (m.ram_estimate_mb ? `~${m.ram_estimate_mb} MB` : "—");
+    $("#sumRam").textContent = ram;
+    $("#ramPill").textContent = ram === "—" ? "RAM —" : `RAM ${ram}`;
+    $("#sumProgress").textContent = `${Math.round(100 * (Number(m.progress) || 0))}%`;
+  }
+
+  // ---------------------------------------------------------------- scopes
+  function scopeCards(selected, disabled) {
+    return S.scopes.map((s) => {
+      const on = selected.includes(s.id);
+      return `<button class="scope-card ${on ? "selected" : ""}" data-scope="${esc(s.id)}" type="button" ${disabled ? "disabled" : ""} aria-pressed="${on}">
+        <span class="s-icon">${esc(s.icon)}</span>
+        <span class="s-body"><span class="s-name">${esc(s.label)}</span><span class="s-blurb">${esc(s.blurb)}</span></span>
+        <span class="s-check"></span>
+      </button>`;
+    }).join("");
+  }
+
+  function renderTrainScopes(m, full) {
+    const busy = ["training", "pausing", "stopping"].includes(m.status);
+    if (!S.scopeDirty) S.selectedScopes = [...(m.scopes || [])];
+    $("#scopeGrid").innerHTML = scopeCards(S.selectedScopes, busy);
+    $("#scopeHint").textContent = busy ? "Pause training to edit scopes" : "Click to select or deselect";
+    $("#scopeStatus").textContent = S.scopeDirty ? "Unsaved scope changes" : `Active: ${(m.scopes || []).map(scopeLabel).join(" + ") || "none"}`;
+    $("#applyScopesBtn").hidden = !S.scopeDirty || busy;
+    $("#trainOnline").checked = !!m.online;
+    if (full) {
+      $("#customText").value = "";
+      $("#fileTags").innerHTML = "";
+    }
+  }
+
+  function markScopeDirty() {
+    const current = [...(S.selected?.scopes || [])].sort().join(",");
+    const chosen = [...S.selectedScopes].sort().join(",");
+    S.scopeDirty = current !== chosen;
+    renderTrainScopes(S.selected, false);
+  }
+
+  $("#scopeGrid").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-scope]");
+    if (!card || card.disabled) return;
+    const id = card.dataset.scope;
+    if (S.selectedScopes.includes(id)) S.selectedScopes = S.selectedScopes.filter((x) => x !== id);
+    else S.selectedScopes.push(id);
+    markScopeDirty();
+  });
+
+  async function applyScopes() {
+    if (!S.selected || !S.scopeDirty) return;
+    const body = {
+      scopes: S.selectedScopes,
+      text: $("#customText").value,
+      online: $("#trainOnline").checked,
     };
+    const btn = $("#applyScopesBtn");
+    btn.disabled = true;
+    try {
+      const meta = await api(`/api/models/${encodeURIComponent(S.selected.id)}/scopes`, { method: "POST", body: JSON.stringify(body) });
+      S.selected = meta;
+      S.selectedScopes = [...(meta.scopes || [])];
+      S.scopeDirty = false;
+      S.startLoss = meta.loss ?? null;
+      await refreshModels();
+      toast("Scopes updated · token stream rebuilt", "ok");
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $("#applyScopesBtn").addEventListener("click", applyScopes);
+
+  // ---------------------------------------------------------------- training
+  function renderTrain(m, full) {
+    $("#sizeVirtual").textContent = fmtNum(m.virtual_params);
+    $("#sizeTarget").textContent = m.target_label || fmtNum(m.target_params || m.virtual_params);
+    $("#sizePhysical").textContent = fmtNum(m.physical_params);
+    $("#sizeDisk").textContent = fmtBytes(m.disk_bytes);
+    $("#sizeRam").textContent = m.last_ram_mb ? `${Number(m.last_ram_mb).toFixed(1)} MB` : (m.ram_estimate_mb ? `~${m.ram_estimate_mb} MB` : "—");
+    $("#depthLabel").textContent = `${m.loops_max || 1}× folded`;
+    $$("#loopLadder span").forEach((s) => s.classList.toggle("active", +s.dataset.k === Number(m.loops_max || 1)));
+
+    const busy = ["training", "pausing", "stopping"].includes(m.status);
+    $("#expandBtn").disabled = busy;
+    $("#expandHint").textContent = busy ? "Pause training to expand capacity without losing weights." : `You can expand up to ${m.max_target_label || "—"} without starting over.`;
+
+    renderTrainScopes(m, full);
+
+    if (full) {
+      const d = m.train_defaults || {};
+      $("#trainMode").value = m.training_mode && m.training_mode !== "custom" ? m.training_mode : "continuous";
+      $("#trainCtx").value = d.ctx || m.cur_ctx || 256;
+      $("#startLoops").value = m.cur_loops || 1;
+      $("#targetLoss").value = m.target_loss || 1.8;
+      $("#lossTargetWrap").hidden = $("#trainMode").value !== "target_loss";
+      $("#sessionHint").textContent = $("#trainMode").selectedOptions[0]?.textContent || "Train smoothly until you pause";
+    }
+
+    const st = m.status || "ready";
+    $("#startBtn").hidden = st !== "ready";
+    $("#pauseBtn").hidden = st !== "training";
+    $("#resumeBtn").hidden = !["paused", "stopped", "completed", "failed"].includes(st);
+    $("#resumeBtn").textContent = st === "completed" ? "Continue training" : "Resume training";
+    $("#stopBtn").hidden = !["training", "paused", "pausing", "stopping"].includes(st);
+    $("#startBtn").disabled = S.scopeDirty;
+    $("#pauseBtn").disabled = st !== "training";
+    $("#resumeBtn").disabled = S.scopeDirty;
+    $("#stopBtn").disabled = !["training", "paused"].includes(st);
+
+    updateProgressUI(
+      Number(m.progress) || 0,
+      Number(m.steps) || 0,
+      Number(m.tokens_trained) || 0,
+      m.eta_sec,
+      m.status
+    );
+    renderStatusStrip(m);
+    renderScopeProgress(m);
+  }
+
+  function renderStatusStrip(m) {
+    const scopes = (m.scopes || []).map(scopeLabel).join(" + ") || "none";
+    const ram = m.last_ram_mb ? `${Number(m.last_ram_mb).toFixed(1)} MB` : (m.ram_estimate_mb ? `~${m.ram_estimate_mb} MB` : "—");
+    $("#statusStrip").innerHTML = `Target: <b>${esc(m.target_label || fmtNum(m.virtual_params))}</b> &nbsp;•&nbsp; Learning: <b>${esc(scopes)}</b> &nbsp;•&nbsp; Depth: <b>${m.loops_max || 1}× folded</b> &nbsp;•&nbsp; RAM: <b>${esc(ram)}</b>`;
+  }
+
+  function renderScopeProgress(m) {
+    const steps = m.scope_steps || {};
+    const toks = m.scope_tokens || {};
+    const ids = Object.keys(steps).filter((id) => steps[id] > 0 || (m.scopes || []).includes(id));
+    if (!ids.length) { $("#scopeProgress").innerHTML = ""; return; }
+    $("#scopeProgress").innerHTML = ids.map((id) => `
+      <div class="scope-stat"><span>${esc(scopeLabel(id))}</span><b>${fmtNum(steps[id] || 0)} steps · ${fmtNum(toks[id] || 0)} tokens</b></div>
+    `).join("");
+  }
+
+  function updateProgressUI(progress, step, tokens, eta, status) {
+    const pct = clamp(Number(progress) || 0, 0, 1);
+    $("#progressFill").style.width = (pct * 100).toFixed(1) + "%";
+    $("#progressPct").textContent = (pct * 100).toFixed(0) + "%";
+    $("#progressLabel").textContent = status === "training" ? "Training in progress" : status === "paused" ? "Paused · weights safe" : status === "completed" ? "Training complete" : "Ready to train";
+    $("#stepLabel").textContent = `${fmtNum(step)} steps`;
+    $("#tokenLabel").textContent = `${fmtNum(tokens)} tokens`;
+    $("#etaLabel").textContent = eta == null || !isFinite(eta) ? "ETA —" : `ETA ${fmtTime(eta)}`;
+    $("#sumProgress").textContent = `${Math.round(pct * 100)}%`;
+  }
+
+  function computeProgress(ev) {
+    const m = S.selected;
+    if (!m) return { progress: 0, eta: null };
+    const step = Number(ev.step) || 0;
+    const target = Number(m.target_steps) || 0;
+    if (target > 0) {
+      return { progress: clamp(step / target, 0, 1), eta: ev.steps_s > 0 ? Math.max(0, (target - step) / ev.steps_s) : null };
+    }
+    if (m.training_mode === "target_loss") {
+      const goal = Number(m.target_loss || 1.8);
+      const start = Number(S.startLoss ?? m.start_loss ?? ev.loss ?? goal);
+      let progress = 0;
+      if (start > goal) progress = (start - Number(ev.loss || 0)) / (start - goal);
+      else progress = Number(ev.loss || 0) <= goal ? 1 : 0;
+      if (!isFinite(progress) || progress <= 0) progress = 1 - Math.exp(-step / 2000);
+      return { progress: clamp(progress, 0, 1), eta: null };
+    }
+    return { progress: clamp(1 - Math.exp(-step / 2500), 0, 1), eta: null };
+  }
+
+  function startTraining() {
+    if (!S.selected) return;
+    if (S.scopeDirty) { toast("Apply or discard scope changes first", "error"); return; }
+    const mode = $("#trainMode").value;
+    const body = {
+      id: S.selected.id,
+      mode,
+      loops: +$("#startLoops").value || 1,
+      ctx: +$("#trainCtx").value || 256,
+    };
+    if (mode === "target_loss") body.target_loss = +$("#targetLoss").value || 1.8;
+    api("/api/train/start", { method: "POST", body: JSON.stringify(body) })
+      .then(() => { toast("Training started", "ok"); refreshModels(); })
+      .catch((e) => toast(e.message, "error"));
+  }
+
+  function resumeTraining() {
+    if (!S.selected) return;
+    if (S.scopeDirty) { applyScopes().then(() => doResume()); return; }
+    doResume();
+  }
+  function doResume() {
+    const mode = $("#trainMode").value;
+    const body = { id: S.selected.id, mode, loops: +$("#startLoops").value || 1, ctx: +$("#trainCtx").value || 256 };
+    if (mode === "target_loss") body.target_loss = +$("#targetLoss").value || 1.8;
+    api("/api/train/resume", { method: "POST", body: JSON.stringify(body) })
+      .then(() => { toast("Training resumed", "ok"); refreshModels(); })
+      .catch((e) => toast(e.message, "error"));
+  }
+
+  $("#startBtn").addEventListener("click", startTraining);
+  $("#resumeBtn").addEventListener("click", resumeTraining);
+  $("#pauseBtn").addEventListener("click", () => {
+    if (!S.selected) return;
+    api("/api/train/pause", { method: "POST", body: JSON.stringify({ id: S.selected.id }) })
+      .then(() => { toast("Pausing after the current step…"); refreshModels(); })
+      .catch((e) => toast(e.message, "error"));
+  });
+  $("#stopBtn").addEventListener("click", () => {
+    if (!S.selected) return;
+    api("/api/train/stop", { method: "POST", body: JSON.stringify({ id: S.selected.id }) })
+      .then(() => { toast("Stopping…"); refreshModels(); })
+      .catch((e) => toast(e.message, "error"));
+  });
+  $("#trainMode").addEventListener("change", () => {
+    $("#lossTargetWrap").hidden = $("#trainMode").value !== "target_loss";
+    $("#sessionHint").textContent = $("#trainMode").selectedOptions[0]?.textContent || "";
+  });
+
+  // ---------------------------------------------------------------- expand
+  function openExpand() {
+    const m = S.selected;
+    if (!m) return;
+    if (["training", "pausing", "stopping"].includes(m.status)) { toast("Pause training before expanding", "error"); return; }
+    $("#expandCurrent").textContent = fmtNum(m.virtual_params);
+    $("#expandPhysical").textContent = fmtNum(m.physical_params);
+    $("#expandMax").textContent = m.max_target_label || "—";
+    $("#expandInput").value = m.target_label || "2B";
+    $("#expandSlider").value = paramsToSlider(Math.min(parseSize(m.target_label), m.max_target_params || parseSize(m.target_label)));
+    updateExpandPreview();
+    $("#expandModal").hidden = false;
+  }
+  function updateExpandPreview() {
+    const m = S.selected;
+    if (!m) return;
+    const target = parseSize($("#expandInput").value);
+    const phys = Number(m.physical_params) || 1;
+    const cap = Number(m.capacity_loops) || 64;
+    const loops = clamp(Math.round(target / phys), 1, cap);
+    const virtual = phys * loops;
+    $("#expandLoops").textContent = `${loops}×`;
+    const btn = $("#doExpandBtn");
+    const current = Number(m.loops_max) || 1;
+    if (loops <= current) {
+      btn.disabled = true;
+      $("#expandNote").textContent = `Choose a target above ${fmtNum(m.virtual_params)} (currently ${current}× folded).`;
+    } else {
+      btn.disabled = false;
+      $("#expandNote").textContent = `New capacity: ${fmtNum(virtual)} virtual parameters · ${loops}× folded. All trained weights are kept.`;
+    }
+  }
+  $("#expandBtn").addEventListener("click", openExpand);
+  $("#closeExpand").addEventListener("click", () => { $("#expandModal").hidden = true; });
+  $("#expandModal").addEventListener("click", (e) => { if (e.target === $("#expandModal")) $("#expandModal").hidden = true; });
+  $("#expandInput").addEventListener("input", () => {
+    $("#expandSlider").value = paramsToSlider(parseSize($("#expandInput").value));
+    updateExpandPreview();
+  });
+  $("#expandSlider").addEventListener("input", () => {
+    $("#expandInput").value = fmtNum(sliderToParams($("#expandSlider").value));
+    updateExpandPreview();
+  });
+  $("#doExpandBtn").addEventListener("click", async () => {
+    if (!S.selected) return;
+    const target = parseSize($("#expandInput").value);
+    const btn = $("#doExpandBtn");
+    btn.disabled = true;
+    try {
+      const meta = await api(`/api/models/${encodeURIComponent(S.selected.id)}/expand`, { method: "POST", body: JSON.stringify({ target_params: target }) });
+      S.selected = meta;
+      $("#expandModal").hidden = true;
+      await refreshModels();
+      renderAll(true);
+      toast(`Expanded to ${fmtNum(meta.virtual_params)} virtual · ${meta.loops_max}× folded`, "ok");
+    } catch (e) { toast(e.message, "error"); }
+    finally { btn.disabled = false; }
+  });
+
+  // ---------------------------------------------------------------- new model
+  function openNew() {
+    $("#newModal").hidden = false;
+    $("#modelName").value = "";
+    S.newScopes = ["general"];
+    S.newTarget = 1_000_000;
+    $("#onlineToggle").checked = false;
+    $("#newCustomText").value = "";
+    $("#newFileTags").innerHTML = "";
+    $("#newMode").value = "continuous";
+    $("#newLossWrap").hidden = true;
+    renderNewScopes();
+    setNewTarget(1_000_000);
+  }
+  function closeNew() { $("#newModal").hidden = true; }
+
+  function setNewTarget(n) {
+    S.newTarget = clamp(parseSize(n), 500_000, 20_000_000_000);
+    $("#sizeInput").value = fmtNum(S.newTarget);
+    $("#sizeSlider").value = paramsToSlider(S.newTarget);
+    $$("#sizeChips .chip").forEach((b) => b.classList.toggle("active", Number(b.dataset.params) === S.newTarget));
+    $("#modelName").placeholder = `${fmtNum(S.newTarget)} model`;
+    updatePreview();
+  }
+
+  let previewTimer = null;
+  function updatePreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(async () => {
+      try {
+        const est = await api("/api/estimate", { method: "POST", body: JSON.stringify({ target_params: S.newTarget }) });
+        S.estimate = est;
+        $("#previewTarget").textContent = est.target_label;
+        $("#previewDisk").textContent = fmtBytes(est.disk_bytes);
+        $("#previewRam").textContent = `~${est.ram_mb} MB`;
+        $("#previewShape").textContent = `d${est.d_model} · ${est.layers}L · ${est.loops}×`;
+        $("#previewMax").textContent = est.max_target_label;
+      } catch (_) { /* preview is optional */ }
+    }, 180);
+  }
+
+  function renderNewScopes() {
+    $("#newScopeGrid").innerHTML = scopeCards(S.newScopes, false);
+  }
+  $("#newScopeGrid").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-scope]");
+    if (!card) return;
+    const id = card.dataset.scope;
+    if (S.newScopes.includes(id)) S.newScopes = S.newScopes.filter((x) => x !== id);
+    else S.newScopes.push(id);
+    renderNewScopes();
+  });
+
+  $("#newModelBtn").addEventListener("click", openNew);
+  $("#emptyNewBtn").addEventListener("click", openNew);
+  $("#closeModal").addEventListener("click", closeNew);
+  $("#newModal").addEventListener("click", (e) => { if (e.target === $("#newModal")) closeNew(); });
+  $("#sizeChips").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-params]");
+    if (b) setNewTarget(Number(b.dataset.params));
+  });
+  $("#sizeSlider").addEventListener("input", () => setNewTarget(sliderToParams($("#sizeSlider").value)));
+  $("#sizeInput").addEventListener("change", () => setNewTarget($("#sizeInput").value));
+  $("#newMode").addEventListener("change", () => { $("#newLossWrap").hidden = $("#newMode").value !== "target_loss"; });
+
+  async function createModel() {
+    if (S.busy) return;
+    const name = $("#modelName").value.trim() || `${fmtNum(S.newTarget)} model`;
+    const scopes = S.newScopes.length ? [...S.newScopes] : ["general"];
+    const text = $("#newCustomText").value;
+    const online = $("#onlineToggle").checked;
+    const mode = $("#newMode").value;
     const btn = $("#createBtn");
     const label = $(".btn-label", btn);
     const spin = $(".spinner", btn);
     S.busy = true;
     btn.disabled = true;
-    label.textContent = "Forging model…";
+    label.textContent = "Building model…";
     spin.hidden = false;
     try {
-      const meta = await api("/api/models/create", { method: "POST", body: JSON.stringify(payload) });
-      toast(`Created ${meta.name} · ${fmtBytes(meta.disk_bytes)}`, "ok");
+      const meta = await api("/api/models/create", {
+        method: "POST",
+        body: JSON.stringify({
+          name, target_params: S.newTarget, scopes, text, online,
+          vocab: S.newTarget <= 2_000_000 ? 256 : 2048,
+        }),
+      });
       await refreshModels();
-      setRunModel(meta.id, meta.name, opts.steps);
-      label.textContent = "Starting training…";
-      await api("/api/train/start", { method: "POST", body: JSON.stringify({ id: meta.id, ...opts }) });
-      toast("Training started — watch the live forge", "ok");
-      switchTab("train");
+      await selectModel(meta.id);
+      closeNew();
+      toast(`Created ${meta.name} · ${fmtBytes(meta.disk_bytes)}`, "ok");
+      const body = { id: meta.id, mode, loops: 1, ctx: (meta.train_defaults || {}).ctx || 256 };
+      if (mode === "target_loss") body.target_loss = +$("#newTargetLoss").value || 1.8;
+      await api("/api/train/start", { method: "POST", body: JSON.stringify(body) });
+      toast("Training started — watch it live", "ok");
+      switchWs("train");
+      refreshModels();
     } catch (e) {
       toast(e.message, "error");
     } finally {
@@ -213,86 +657,160 @@
       spin.hidden = true;
     }
   }
-  $("#createBtn").addEventListener("click", createAndTrain);
+  $("#createBtn").addEventListener("click", createModel);
 
-  // ---------------------------------------------------------------- live run
-  function setRunModel(id, name, steps) {
-    S.runModel = id;
-    S.runName = name || id;
-    S.targetSteps = Math.max(1, steps || 80);
-    S.series = { step: [], loss: [], speed: [], ram: [], disk: [], ret: [] };
-    $("#runName").textContent = S.runName;
-    $("#runSub").textContent = `${id} · streaming from disk`;
-    $("#liveStatus").textContent = "training";
-    $("#liveStatus").className = "status-badge training";
-    $("#pauseBtn").disabled = false;
-    $("#resumeBtn").disabled = true;
-    $("#stopBtn").disabled = false;
-    $("#runLog").innerHTML = "";
-    updateProgress(0, S.targetSteps);
-    redrawCharts();
+  // ---------------------------------------------------------------- dataset upload
+  function bindDropzone(zoneId, inputId, browseId, textId, tagsId) {
+    const zone = $("#" + zoneId), input = $("#" + inputId);
+    $("#" + browseId).addEventListener("click", () => input.click());
+    zone.addEventListener("click", (e) => { if (e.target === zone) input.click(); });
+    ["dragenter", "dragover"].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add("drag"); }));
+    ["dragleave", "drop"].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove("drag"); }));
+    const read = (files) => {
+      const arr = Array.from(files || []);
+      if (!arr.length) return;
+      let pending = arr.length;
+      const parts = [], tags = [];
+      arr.forEach((f) => {
+        const r = new FileReader();
+        r.onload = () => {
+          parts.push(String(r.result || ""));
+          tags.push(`<span>${esc(f.name)}</span>`);
+          if (--pending === 0) {
+            const cur = $("#" + textId).value.trim();
+            $("#" + textId).value = (cur ? cur + "\n\n" : "") + parts.join("\n\n");
+            $("#" + tagsId).innerHTML = tags.join("");
+            toast(`${arr.length} file${arr.length > 1 ? "s" : ""} loaded`, "ok");
+          }
+        };
+        r.onerror = () => { if (--pending === 0) toast("Could not read file", "error"); };
+        r.readAsText(f);
+      });
+    };
+    zone.addEventListener("drop", (e) => read(e.dataTransfer.files));
+    input.addEventListener("change", () => read(input.files));
+  }
+  bindDropzone("dropzone", "fileInput", "browseBtn", "customText", "fileTags");
+  bindDropzone("newDropzone", "newFileInput", "newBrowseBtn", "newCustomText", "newFileTags");
+  $("#loadStarterBtn").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/dataset/load-starter", { method: "POST", body: "{}" });
+      $("#newCustomText").value = r.text || "";
+      toast(`Loaded built-in starter dataset · ${fmtNum(r.chars || 0)} chars`, "ok");
+    } catch (e) { toast(e.message, "error"); }
+  });
+
+  // ---------------------------------------------------------------- chat
+  function renderChatMeta(m) {
+    $("#sendBtn").disabled = !m;
   }
 
-  function updateProgress(step, target) {
-    const pct = Math.max(0, Math.min(100, (step / Math.max(1, target)) * 100));
-    $("#progressFill").style.width = pct.toFixed(1) + "%";
-    $("#stepLabel").textContent = `step ${step} / ${target}`;
-    $("#progressPct").textContent = pct.toFixed(0) + "%";
-  }
-
-  function onStep(ev) {
-    if (!S.runModel) setRunModel(ev.id, ev.id, ev.step || 1);
-    if (ev.id !== S.runModel) return;
-    S.series.step.push(ev.step || 0);
-    S.series.loss.push(Number(ev.loss) || 0);
-    S.series.speed.push(Number(ev.tok_s) || 0);
-    S.series.ram.push(Number(ev.ram_mb) || 0);
-    S.series.disk.push(Number(ev.disk_mb_s) || 0);
-    S.series.ret.push(Number(ev.retention) || 0);
-    for (const k of Object.keys(S.series)) {
-      if (S.series[k].length > 260) S.series[k].shift();
+  function renderChat(res) {
+    const wrap = document.createElement("div");
+    wrap.className = "answer-block";
+    const p = document.createElement("div");
+    p.className = "answer-prompt";
+    p.textContent = "prompt · " + (res.prompt || "");
+    const t = document.createElement("div");
+    t.className = "answer-text";
+    t.textContent = res.text || "(no tokens generated)";
+    const stats = document.createElement("div");
+    stats.className = "answer-stats";
+    stats.innerHTML = `<span><b>${res.tokens.length}</b> tokens</span>
+      <span><b>${fmtPct(res.retention)}</b> routes kept</span>
+      <span><b>${res.loops}×</b> folded depth</span>
+      <span><b>${(Number(res.ram_mb) || 0).toFixed(1)} MB</b> engine RAM</span>`;
+    wrap.append(p, t, stats);
+    if ($("#xrayToggle").checked) {
+      const chips = document.createElement("div");
+      chips.className = "xray-prompt";
+      chips.style.marginTop = "10px";
+      (res.prompt_pieces || []).forEach((piece, i) => {
+        const tr = (res.trace || [])[i] || { retained: 0, total: 1 };
+        const frac = tr.total > 0 ? tr.retained / tr.total : 0;
+        const state = frac >= 0.5 ? "kept" : (frac > 0 ? "mixed" : "folded");
+        const span = document.createElement("span");
+        span.className = "tok " + (piece && piece.trim() ? state : "space");
+        span.textContent = piece && piece.trim() ? piece : (piece || "·");
+        span.title = `kept ${tr.retained}/${tr.total} layer-groups`;
+        chips.appendChild(span);
+      });
+      wrap.appendChild(chips);
     }
-    S.targetSteps = Math.max(S.targetSteps, ev.step || 0);
+    $("#response").innerHTML = "";
+    $("#response").appendChild(wrap);
+    renderXray(res);
+  }
 
-    $("#mLoss").textContent = (Number(ev.loss) || 0).toFixed(4);
-    $("#mPpl").textContent = `perplexity ${(Number(ev.ppl) || 0).toFixed(1)}`;
-    $("#mTok").textContent = `${(Number(ev.tok_s) || 0).toFixed(0)} tok/s`;
-    $("#mSteps").textContent = `${(Number(ev.steps_s) || 0).toFixed(2)} steps/s`;
-    $("#mRam").textContent = `${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
-    $("#mDisk").textContent = `${(Number(ev.disk_mb_s) || 0).toFixed(0)} MB/s disk`;
-    $("#mCpu").textContent = `cpu ${Math.round(Number(ev.cpu_pct) || 0)}%`;
-    $("#mRet").textContent = fmtPct(ev.retention);
-    $("#mLambda").textContent = `λ budget ${(Number(ev.lambda) || 0).toFixed(3)}`;
-    $("#lossLast").textContent = `loss ${(Number(ev.loss) || 0).toFixed(4)}`;
-    $("#speedLast").textContent = `${(Number(ev.tok_s) || 0).toFixed(0)} tok/s`;
-    $("#ramLast").textContent = `${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
-    $("#liveStatus").textContent = "training";
-    $("#liveStatus").className = "status-badge training";
-    $("#pauseBtn").disabled = false;
-    $("#resumeBtn").disabled = true;
-    $("#stopBtn").disabled = false;
-    updateProgress(ev.step || 0, S.targetSteps);
+  function renderXray(res) {
+    const box = $("#xrayPrompt");
+    box.innerHTML = "";
+    if (!res) { box.innerHTML = `<span class="muted">No prompt yet.</span>`; return; }
+    if (!$("#xrayToggle").checked) {
+      box.innerHTML = `<span class="muted">X-Ray off. Enable it to color prompt tokens by routing decision.</span>`;
+      return;
+    }
+    let kept = 0, folded = 0;
+    (res.prompt_pieces || []).forEach((piece, i) => {
+      const tr = (res.trace || [])[i] || { retained: 0, total: 1 };
+      const frac = tr.total > 0 ? tr.retained / tr.total : 0;
+      if (frac > 0) kept++; else folded++;
+      const state = frac >= 0.5 ? "kept" : (frac > 0 ? "mixed" : "folded");
+      const span = document.createElement("span");
+      span.className = "tok " + (piece && piece.trim() ? state : "space");
+      span.textContent = piece && piece.trim() ? piece : (piece || "·");
+      span.title = `kept ${tr.retained}/${tr.total} layer-groups`;
+      box.appendChild(span);
+    });
+    $("#xRetained").textContent = `${kept} / ${kept + folded}`;
+    $("#xFolded").textContent = `${folded}`;
+    $("#xLoops").textContent = `${res.loops || 1}×`;
+    $("#xRam").textContent = `${(Number(res.ram_mb) || 0).toFixed(1)} MB`;
+    $("#xrayNote").textContent = `${kept} of ${kept + folded} prompt tokens kept at least one layer-group in the exact KV cache (${fmtPct(res.retention)} of all token-layer routes). The rest were folded into the recurrent state.`;
+  }
 
-    $("#ramPill").textContent = `RAM ${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
-    $("#heroRam").textContent = `${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
-    $("#loopPill").textContent = `${ev.loops || 1}× depth`;
+  async function sendChat() {
+    if (!S.selected) { toast("Pick a model first", "error"); return; }
+    const prompt = $("#chatPrompt").value;
+    const btn = $("#sendBtn");
+    btn.disabled = true;
+    $("#response").innerHTML = `<div class="response-empty"><span class="typing">generating through the folded stack…</span></div>`;
+    try {
+      const res = await api("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          id: S.selected.id, prompt,
+          max_tokens: +$("#chatMax").value,
+          temperature: +$("#chatTemp").value,
+          top_k: +$("#chatTopK").value,
+        }),
+      });
+      S.lastChat = res;
+      renderChat(res);
+    } catch (e) {
+      $("#response").innerHTML = `<div class="response-empty">${esc(e.message)}</div>`;
+      toast(e.message, "error");
+    } finally { btn.disabled = false; }
+  }
+  $("#sendBtn").addEventListener("click", sendChat);
+  $("#chatPrompt").addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); sendChat(); }
+  });
+  $("#chatTemp").addEventListener("input", () => { $("#chatTempOut").textContent = (+$("#chatTemp").value).toFixed(1); });
+  $("#chatTopK").addEventListener("input", () => { $("#chatTopKOut").textContent = $("#chatTopK").value; });
+  $$(".examples .chip").forEach((b) => b.addEventListener("click", () => { $("#chatPrompt").value = b.dataset.example; $("#chatPrompt").focus(); }));
+  $("#xrayToggle").addEventListener("change", () => { if (S.lastChat) renderChat(S.lastChat); else renderXray(null); });
 
-    const g = $("#retGauge");
-    const frac = Math.max(0, Math.min(1, Number(ev.retention) || 0));
-    const circumference = 2 * Math.PI * 48;
-    g.style.strokeDasharray = `${(circumference * frac).toFixed(1)} ${circumference.toFixed(1)}`;
-    $("#gaugeVal").textContent = fmtPct(ev.retention);
-    const ratio = frac > 0.0001 ? (1 - frac) / frac : 99;
-    $("#compression").textContent = `1 : ${ratio.toFixed(ratio > 10 ? 0 : 1)}`;
-    $("#ctxVal").textContent = `${ev.ctx || 0} tok`;
-    $$("#loopLadder span").forEach((s) => s.classList.toggle("active", +s.dataset.k === (ev.loops || 1)));
-
-    appendLog(`step ${ev.step} · loss ${(Number(ev.loss) || 0).toFixed(4)} · ${(Number(ev.tok_s) || 0).toFixed(0)} tok/s · ${(Number(ev.ram_mb) || 0).toFixed(1)} MB · keep ${fmtPct(ev.retention)}`);
-    redrawCharts();
+  // ---------------------------------------------------------------- telemetry
+  function renderTelemetryMeta(m) {
+    if (m.loss != null) $("#mLoss").textContent = Number(m.loss).toFixed(4);
+    if (m.last_ram_mb) $("#mRam").textContent = `${Number(m.last_ram_mb).toFixed(1)} MB`;
+    if (m.cur_loops) $$("#telemetryLadder span").forEach((s) => s.classList.toggle("active", +s.dataset.k === Number(m.cur_loops)));
   }
 
   function appendLog(text, cls = "") {
     const log = $("#runLog");
+    if (!log) return;
     if (log.querySelector(".log-empty")) log.innerHTML = "";
     const div = document.createElement("div");
     div.className = cls;
@@ -302,46 +820,7 @@
     log.scrollTop = log.scrollHeight;
   }
 
-  function onFinish(ev) {
-    const ok = ev.event === "done";
-    $("#liveStatus").textContent = ok ? "completed" : "stopped";
-    $("#liveStatus").className = "status-badge " + (ok ? "completed" : "paused");
-    $("#pauseBtn").disabled = true;
-    $("#resumeBtn").disabled = true;
-    $("#stopBtn").disabled = true;
-    appendLog(ok ? `done · ${ev.steps} steps · ${fmtTime(ev.elapsed)}` : `stopped at step ${ev.steps}`, ok ? "ok" : "warn");
-    toast(ok ? `Training finished in ${fmtTime(ev.elapsed)}` : "Training stopped", ok ? "ok" : "");
-    refreshModels();
-  }
-
-  $("#pauseBtn").addEventListener("click", async () => {
-    if (!S.runModel) return;
-    try {
-      await api("/api/train/pause", { method: "POST", body: JSON.stringify({ id: S.runModel }) });
-      $("#liveStatus").textContent = "paused"; $("#liveStatus").className = "status-badge paused";
-      $("#pauseBtn").disabled = true; $("#resumeBtn").disabled = false;
-      toast("Training paused");
-    } catch (e) { toast(e.message, "error"); }
-  });
-  $("#resumeBtn").addEventListener("click", async () => {
-    if (!S.runModel) return;
-    try {
-      await api("/api/train/resume", { method: "POST", body: JSON.stringify({ id: S.runModel }) });
-      $("#liveStatus").textContent = "training"; $("#liveStatus").className = "status-badge training";
-      $("#pauseBtn").disabled = false; $("#resumeBtn").disabled = true;
-      toast("Training resumed", "ok");
-    } catch (e) { toast(e.message, "error"); }
-  });
-  $("#stopBtn").addEventListener("click", async () => {
-    if (!S.runModel) return;
-    try {
-      await api("/api/train/stop", { method: "POST", body: JSON.stringify({ id: S.runModel }) });
-      toast("Stopping after the current step…");
-    } catch (e) { toast(e.message, "error"); }
-  });
-
-  // ---------------------------------------------------------------- charts
-  function drawChart(svgId, series, opts = {}) {
+  function drawChart(svgId, series) {
     const svg = $(svgId);
     if (!svg) return;
     const vb = svg.viewBox.baseVal;
@@ -391,20 +870,15 @@
     });
 
     const dot = svg.querySelector("circle");
-    if (dot && series.length) {
-      const s = series[0];
-      if (s.data.length) {
-        dot.setAttribute("cx", X(s.data.length - 1));
-        dot.setAttribute("cy", Y(s.data[s.data.length - 1]));
-        dot.style.display = "";
-      } else dot.style.display = "none";
-    }
+    if (dot && series.length && series[0].data.length) {
+      dot.setAttribute("cx", X(series[0].data.length - 1));
+      dot.setAttribute("cy", Y(series[0].data[series[0].data.length - 1]));
+      dot.style.display = "";
+    } else if (dot) dot.style.display = "none";
   }
 
   function redrawCharts() {
-    drawChart("#lossChart", [
-      { id: "lossPath", areaId: "lossArea", data: S.series.loss },
-    ]);
+    drawChart("#lossChart", [{ id: "lossPath", areaId: "lossArea", data: S.series.loss }]);
     drawChart("#speedChart", [{ id: "speedPath", data: S.series.speed }]);
     drawChart("#ramChart", [
       { id: "ramPath", data: S.series.ram },
@@ -412,227 +886,89 @@
     ]);
   }
 
-  // ---------------------------------------------------------------- models
-  async function refreshModels() {
-    try {
-      const data = await api("/api/models");
-      S.models = data.models || [];
-      $("#modelCount").textContent = S.models.length;
-      renderModels();
-      updateModelSelect();
-    } catch (e) { /* offline */ }
-  }
-
-  function statusBadge(st) {
-    const map = {
-      training: "training", completed: "completed", paused: "paused",
-      stopped: "paused", failed: "failed", ready: "ready",
-    };
-    return `<span class="status-badge ${map[st] || ""}">${esc(st || "ready")}</span>`;
-  }
-
-  function renderModels() {
-    const grid = $("#modelGrid");
-    const empty = $("#modelEmpty");
-    let list = S.models.slice();
-    if (S.filter === "training") list = list.filter((m) => m.status === "training" || m.status === "paused");
-    if (S.filter === "completed") list = list.filter((m) => m.status === "completed" || m.status === "stopped");
-    grid.innerHTML = list.map((m) => {
-      const le = m.last_event || {};
-      const loss = m.loss ?? le.loss;
-      const steps = m.steps ?? le.step ?? 0;
-      const tok = m.tokens_trained ?? le.tokens ?? 0;
-      return `
-      <article class="model-card" data-id="${esc(m.id)}">
-        <div class="model-head">
-          <div><h3>${esc(m.name)}</h3><div class="sub">${esc(m.preset_label || m.preset)} · ${esc(m.quant || "")} · ${esc(m.tokenizer_kind || "byte")}</div></div>
-          ${statusBadge(m.status)}
-        </div>
-        <div class="model-big">${fmtNum(m.virtual_params)}<span>virtual params</span></div>
-        <div class="model-stats">
-          <div><label>disk</label><b>${fmtBytes(m.disk_bytes)}</b></div>
-          <div><label>physical</label><b>${fmtNum(m.physical_params)}</b></div>
-          <div><label>steps</label><b>${fmtNum(steps)}</b></div>
-          <div><label>tokens</label><b>${fmtNum(tok)}</b></div>
-          <div><label>loss</label><b>${loss == null ? "—" : Number(loss).toFixed(4)}</b></div>
-          <div><label>depth</label><b>${m.cur_loops || 1}× / ${m.loops_max || 1}×</b></div>
-        </div>
-        <div class="model-actions">
-          <button class="btn" data-action="chat">Chat</button>
-          <a class="btn ghost" href="/api/models/${encodeURIComponent(m.id)}/download">Export</a>
-          <button class="btn ghost" data-action="train" ${m.status === "training" ? "disabled" : ""}>${steps > 0 ? "Continue" : "Train"}</button>
-          <button class="btn danger" data-action="delete">Delete</button>
-        </div>
-      </article>`;
-    }).join("");
-    empty.hidden = list.length !== 0;
-    if (!list.length && S.models.length && S.filter !== "all") {
-      empty.hidden = false;
-      empty.querySelector("h3").textContent = "Nothing in this filter";
-      empty.querySelector("p").textContent = "Try All, or start another model.";
-    }
-  }
-
-  $("#modelGrid").addEventListener("click", async (e) => {
-    const card = e.target.closest(".model-card");
-    if (!card) return;
-    const id = card.dataset.id;
-    const btn = e.target.closest("[data-action]");
-    if (!btn) return;
-    const action = btn.dataset.action;
-    const meta = S.models.find((m) => m.id === id);
-    if (action === "chat") {
-      switchTab("chat");
-      const sel = $("#chatModel");
-      sel.value = id;
-      $("#chatPrompt").focus();
-    } else if (action === "delete") {
-      if (!confirm(`Delete ${meta ? meta.name : id}? This removes the .arkmodel file.`)) return;
-      try {
-        await api(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
-        toast("Model deleted");
-        refreshModels();
-      } catch (err) { toast(err.message, "error"); }
-    } else if (action === "train") {
-      const preset = S.presets.find((p) => p.id === (meta && meta.preset)) || S.presets[0] || {};
-      const opts = {
-        steps: preset.steps || 80, ctx: preset.ctx || 64, loops: preset.loops || 1,
-        batch: preset.batch || 1, lr: preset.lr || 0.001,
-        stage_steps: preset.stage_steps || 40, curriculum: !!preset.curriculum,
-      };
-      try {
-        setRunModel(id, meta ? meta.name : id, opts.steps);
-        await api("/api/train/start", { method: "POST", body: JSON.stringify({ id, ...opts }) });
-        toast("Training started", "ok");
-        switchTab("train");
-      } catch (err) { toast(err.message, "error"); }
-    }
-  });
-
-  $$("#modelFilters .chip").forEach((b) => b.addEventListener("click", () => {
-    S.filter = b.dataset.filter;
-    $$("#modelFilters .chip").forEach((x) => x.classList.toggle("active", x === b));
-    renderModels();
-  }));
-
-  // ---------------------------------------------------------------- chat
-  function updateModelSelect() {
-    const sel = $("#chatModel");
-    const prev = sel.value;
-    const usable = S.models.filter((m) => m.status !== "failed");
-    sel.innerHTML = usable.length
-      ? usable.map((m) => `<option value="${esc(m.id)}">${esc(m.name)} · ${fmtNum(m.virtual_params)} (${esc(m.status)})</option>`).join("")
-      : `<option value="">No models yet</option>`;
-    if (prev && usable.some((m) => m.id === prev)) sel.value = prev;
-    $("#sendBtn").disabled = !usable.length;
-  }
-
-  async function sendChat() {
-    const id = $("#chatModel").value;
-    if (!id) { toast("Create a model first", "error"); return; }
-    const prompt = $("#chatPrompt").value;
-    const body = {
-      id, prompt,
-      max_tokens: +$("#chatMax").value,
-      temperature: +$("#chatTemp").value,
-      top_k: +$("#chatTopK").value,
-    };
-    const btn = $("#sendBtn");
-    btn.disabled = true;
-    $("#response").innerHTML = `<div class="response-empty"><span class="typing"><i></i><i></i><i></i></span> streaming through the folded stack…</div>`;
-    try {
-      const res = await api("/api/chat", { method: "POST", body: JSON.stringify(body) });
-      S.lastChat = res;
-      renderChat(res);
-      $("#xRam").textContent = `${(Number(res.ram_mb) || 0).toFixed(1)} MB`;
-    } catch (e) {
-      $("#response").innerHTML = `<div class="response-empty">${esc(e.message)}</div>`;
-      toast(e.message, "error");
-    } finally {
-      btn.disabled = false;
-    }
-  }
-  $("#sendBtn").addEventListener("click", sendChat);
-  $("#chatPrompt").addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); sendChat(); }
-  });
-  $("#chatTemp").addEventListener("input", () => { $("#chatTempOut").textContent = (+$("#chatTemp").value).toFixed(1); });
-  $("#chatTopK").addEventListener("input", () => { $("#chatTopKOut").textContent = $("#chatTopK").value; });
-  $$(".examples .chip").forEach((b) => b.addEventListener("click", () => { $("#chatPrompt").value = b.dataset.example; $("#chatPrompt").focus(); }));
-
-  function renderChat(res) {
-    const xray = $("#xrayToggle").checked;
-    const wrap = document.createElement("div");
-    wrap.className = "answer-block";
-    const p = document.createElement("div");
-    p.className = "answer-prompt";
-    p.textContent = "prompt · " + (res.prompt || "");
-    const t = document.createElement("div");
-    t.className = "answer-text";
-    t.textContent = res.text || "(no tokens generated)";
-    const stats = document.createElement("div");
-    stats.className = "answer-stats";
-    stats.innerHTML = `<span><b>${res.tokens.length}</b> tokens</span>
-      <span><b>${fmtPct(res.retention)}</b> routes kept</span>
-      <span><b>${res.loops}×</b> folded depth</span>
-      <span><b>${(Number(res.ram_mb) || 0).toFixed(1)} MB</b> engine RAM</span>`;
-    wrap.append(p, t, stats);
-    if (xray) {
-      const chips = document.createElement("div");
-      chips.className = "xray-prompt";
-      chips.style.marginTop = "12px";
-      (res.prompt_pieces || []).forEach((piece, i) => {
-        const tr = (res.trace || [])[i] || { retained: 0, total: 1 };
-        const frac = tr.total > 0 ? tr.retained / tr.total : 0;
-        const state = frac >= 0.5 ? "kept" : (frac > 0 ? "mixed" : "folded");
-        const span = document.createElement("span");
-        const visible = piece && piece.trim() ? piece : (piece || "·");
-        span.className = "tok " + (piece && piece.trim() ? state : "space");
-        span.textContent = visible;
-        span.title = `kept ${tr.retained}/${tr.total} layer-groups`;
-        chips.appendChild(span);
-      });
-      wrap.appendChild(chips);
-    }
-    $("#response").innerHTML = "";
-    $("#response").appendChild(wrap);
-    renderXray(res);
-  }
-
-  function renderXray(res) {
-    const box = $("#xrayPrompt");
-    box.innerHTML = "";
-    const xray = $("#xrayToggle").checked;
-    if (!res) { box.innerHTML = `<span class="muted">No prompt yet.</span>`; return; }
-    if (!xray) {
-      box.innerHTML = `<span class="muted">X-Ray off. Enable it to color prompt tokens by routing decision.</span>`;
-      return;
-    }
-    let kept = 0, folded = 0;
-    (res.prompt_pieces || []).forEach((piece, i) => {
-      const tr = (res.trace || [])[i] || { retained: 0, total: 1 };
-      const frac = tr.total > 0 ? tr.retained / tr.total : 0;
-      if (frac > 0) kept++; else folded++;
-      const state = frac >= 0.5 ? "kept" : (frac > 0 ? "mixed" : "folded");
-      const span = document.createElement("span");
-      const visible = piece && piece.trim() ? piece : (piece || "·");
-      span.className = "tok " + (piece && piece.trim() ? state : "space");
-      span.textContent = visible;
-      span.title = `kept ${tr.retained}/${tr.total} layer-groups`;
-      box.appendChild(span);
-    });
-    $("#xRetained").textContent = `${kept} / ${kept + folded}`;
-    $("#xFolded").textContent = `${folded}`;
-    $("#xLoops").textContent = `${res.loops || 1}×`;
-    $("#xrayNote").textContent = `${kept} of ${kept + folded} prompt tokens kept at least one layer-group in the exact KV cache (${fmtPct(res.retention)} of all token-layer routes). The rest were folded into the recurrent state.`;
-  }
-
-  $("#xrayToggle").addEventListener("change", () => {
-    if (S.lastChat) renderChat(S.lastChat);
-    else renderXray(null);
-  });
-
   // ---------------------------------------------------------------- SSE
+  function onStep(ev) {
+    if (!S.selected || ev.id !== S.selected.id) return;
+    const m = S.selected;
+    S.series.step.push(ev.step || 0);
+    S.series.loss.push(Number(ev.loss) || 0);
+    S.series.speed.push(Number(ev.tok_s) || 0);
+    S.series.ram.push(Number(ev.ram_mb) || 0);
+    S.series.disk.push(Number(ev.disk_mb_s) || 0);
+    S.series.ret.push(Number(ev.retention) || 0);
+    for (const k of Object.keys(S.series)) if (S.series[k].length > 260) S.series[k].shift();
+
+    if (S.startLoss == null) S.startLoss = Number(ev.loss) || null;
+    const step = Number(ev.step) || 0;
+    const tokens = Number(ev.tokens) || Number(m.tokens_trained) || 0;
+    const prevTokens = Number(m.tokens_trained) || 0;
+    const delta = Math.max(0, tokens - prevTokens);
+    m.steps = step;
+    m.tokens_trained = tokens;
+    m.loss = ev.loss;
+    m.ppl = ev.ppl;
+    m.cur_loops = ev.loops || 1;
+    m.cur_ctx = ev.ctx;
+    m.last_ram_mb = Number(ev.ram_mb) || 0;
+    m.status = "training";
+    const scopeSteps = m.scope_steps || (m.scope_steps = {});
+    const scopeTokens = m.scope_tokens || (m.scope_tokens = {});
+    for (const sid of (m.scopes || [])) {
+      scopeSteps[sid] = (Number(scopeSteps[sid]) || 0) + 1;
+      scopeTokens[sid] = (Number(scopeTokens[sid]) || 0) + delta;
+    }
+    const prog = computeProgress(ev);
+    m.progress = prog.progress;
+    m.eta_sec = prog.eta;
+
+    updateProgressUI(prog.progress, step, tokens, prog.eta, "training");
+    renderStatusStrip(m);
+    renderScopeProgress(m);
+    renderSummary(m);
+    updateSidebarLive();
+
+    $("#mLoss").textContent = (Number(ev.loss) || 0).toFixed(4);
+    $("#mPpl").textContent = `perplexity ${(Number(ev.ppl) || 0).toFixed(1)}`;
+    $("#mTok").textContent = `${(Number(ev.tok_s) || 0).toFixed(0)} tok/s`;
+    $("#mSteps").textContent = `${(Number(ev.steps_s) || 0).toFixed(2)} steps/s`;
+    $("#mRam").textContent = `${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
+    $("#mDisk").textContent = `${(Number(ev.disk_mb_s) || 0).toFixed(0)} MB/s disk`;
+    $("#mCpu").textContent = `cpu ${Math.round(Number(ev.cpu_pct) || 0)}%`;
+    $("#mRet").textContent = fmtPct(ev.retention);
+    $("#mLambda").textContent = `λ budget ${(Number(ev.lambda) || 0).toFixed(3)}`;
+    $("#lossLast").textContent = `loss ${(Number(ev.loss) || 0).toFixed(4)}`;
+    $("#speedLast").textContent = `${(Number(ev.tok_s) || 0).toFixed(0)} tok/s`;
+    $("#ramLast").textContent = `${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
+    $("#ramPill").textContent = `RAM ${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
+
+    const g = $("#retGauge");
+    const frac = clamp(Number(ev.retention) || 0, 0, 1);
+    const circumference = 2 * Math.PI * 48;
+    g.style.strokeDasharray = `${(circumference * frac).toFixed(1)} ${circumference.toFixed(1)}`;
+    $("#gaugeVal").textContent = fmtPct(ev.retention);
+    const ratio = frac > 0.0001 ? (1 - frac) / frac : 99;
+    $("#compression").textContent = `1 : ${ratio.toFixed(ratio > 10 ? 0 : 1)}`;
+    $("#ctxVal").textContent = `${ev.ctx || 0} tok`;
+    $$("#telemetryLadder span").forEach((s) => s.classList.toggle("active", +s.dataset.k === Number(ev.loops || 1)));
+
+    appendLog(`step ${ev.step} · loss ${(Number(ev.loss) || 0).toFixed(4)} · ${(Number(ev.tok_s) || 0).toFixed(0)} tok/s · ${(Number(ev.ram_mb) || 0).toFixed(1)} MB · keep ${fmtPct(ev.retention)}`);
+    if (S.ws === "telemetry") redrawCharts();
+    if (step % 10 === 0) refreshModels(false);
+  }
+
+  function onRunEvent(ev) {
+    const ok = ev.event === "done";
+    const paused = ev.event === "paused";
+    if (S.selected && ev.id === S.selected.id) {
+      S.selected.status = paused ? "paused" : (ok ? "completed" : "stopped");
+      $("#wsStatus").textContent = statusText(S.selected.status);
+      $("#wsStatus").className = "status-badge " + statusClass(S.selected.status);
+      appendLog(ok ? `done · ${fmtNum(ev.steps)} steps · ${fmtTime(ev.elapsed)}` : paused ? `paused at step ${fmtNum(ev.steps)}` : `stopped at step ${fmtNum(ev.steps)}`, ok ? "ok" : "warn");
+    }
+    toast(ok ? `Training finished in ${fmtTime(ev.elapsed)}` : paused ? "Training paused" : "Training stopped", ok ? "ok" : "");
+    refreshModels();
+  }
+
   function connectSSE() {
     const es = new EventSource("/api/events");
     es.onopen = () => setCore(true);
@@ -647,37 +983,40 @@
   function handleEvent(ev) {
     switch (ev.event) {
       case "snapshot":
-        if (ev.presets && ev.presets.length) { S.presets = ev.presets; renderPresets(); }
-        if (ev.models) { S.models = ev.models; $("#modelCount").textContent = S.models.length; renderModels(); updateModelSelect(); }
+        if (ev.scopes) { S.scopes = ev.scopes; renderNewScopes(); }
+        if (ev.models) {
+          S.models = ev.models;
+          if (S.selectedId) S.selected = S.models.find((m) => m.id === S.selectedId) || S.selected;
+          renderSidebar();
+          renderAll(false);
+        }
         break;
-      case "model_created":
-        refreshModels();
-        break;
-      case "step":
-        onStep(ev);
-        break;
+      case "step": onStep(ev); break;
       case "stage":
         appendLog(`unfolded → ${ev.loops}× loops · ctx ${ev.ctx}`, "ok");
-        toast(`Space unfolded to ${ev.loops}× loops / ${ev.ctx} tokens`, "ok");
+        toast(`Space unfolded to ${ev.loops}× loops`, "ok");
         break;
+      case "paused":
       case "done":
-      case "stopped":
-        onFinish(ev);
-        break;
+      case "stopped": onRunEvent(ev); break;
       case "run_started":
-        if (ev.id) setRunModel(ev.id, (S.models.find((m) => m.id === ev.id) || {}).name || ev.id, S.targetSteps);
+        if (S.selected && ev.id === S.selected.id) { S.selected.status = "training"; renderAll(false); }
+        refreshModels(false);
         break;
       case "run_finished":
         refreshModels();
         break;
-      case "status":
-        if (ev.id === S.runModel) {
-          $("#liveStatus").textContent = ev.status;
-          $("#liveStatus").className = "status-badge " + (ev.status === "paused" ? "paused" : "training");
-        }
-        break;
+      case "model_created":
+      case "model_updated":
       case "model_deleted":
         refreshModels();
+        break;
+      case "status":
+        if (S.selected && ev.id === S.selected.id) {
+          S.selected.status = ev.status;
+          $("#wsStatus").textContent = statusText(ev.status);
+          $("#wsStatus").className = "status-badge " + statusClass(ev.status);
+        }
         break;
       case "error":
         toast(ev.message || "engine error", "error");
@@ -691,35 +1030,43 @@
     pill.innerHTML = `<i class="dot"></i> ${ok ? "core online" : "reconnecting"}`;
   }
 
+  // ---------------------------------------------------------------- models refresh
+  async function refreshModels(full = true) {
+    try {
+      const data = await api("/api/models");
+      S.models = data.models || [];
+      if (S.selectedId) {
+        const m = S.models.find((x) => x.id === S.selectedId);
+        if (m) {
+          S.selected = m;
+          if (!S.scopeDirty) S.selectedScopes = [...(m.scopes || [])];
+        }
+      }
+      renderSidebar();
+      renderAll(full);
+    } catch (_) { /* keep the current view */ }
+  }
+
   // ---------------------------------------------------------------- boot
   async function boot() {
-    bindAdvanced();
-    updateCharCount();
+    $("#menuBtn").addEventListener("click", () => $("#sidebar").classList.toggle("open"));
     try {
       S.health = await api("/api/health");
       setCore(!!S.health.core_present);
     } catch (_) { setCore(false); }
     try {
-      const [p, m] = await Promise.all([api("/api/presets"), api("/api/models")]);
-      S.presets = p.presets || [];
-      S.models = m.models || [];
-      renderPresets();
-      selectPreset(S.selectedPreset);
-      $("#modelCount").textContent = S.models.length;
-      renderModels();
-      updateModelSelect();
+      const [scopes, models] = await Promise.all([api("/api/scopes"), api("/api/models")]);
+      S.scopes = scopes.scopes || [];
+      S.models = models.models || [];
+      renderSidebar();
+      renderNewScopes();
+      if (S.models.length) await selectModel(S.models[0].id);
+      else renderAll(true);
     } catch (e) {
-      toast("Could not load presets: " + e.message, "error");
+      toast("Could not load models: " + e.message, "error");
     }
     redrawCharts();
     connectSSE();
-  }
-
-  function bindAdvanced() {
-    $("#customBox").addEventListener("toggle", () => {
-      if ($("#customBox").open) toast("Custom mode: FP32 tiny model with your dimensions");
-    });
-    $("#trainOpts").addEventListener("toggle", () => {});
   }
 
   boot();

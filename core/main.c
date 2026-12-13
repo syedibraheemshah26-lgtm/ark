@@ -35,6 +35,15 @@ static uint64_t file_size(const char *path)
     return (uint64_t)st.st_size;
 }
 
+static int file_exists(const char *path)
+{
+    if (!path || !*path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
 static uint64_t physical_params(const ark_model_t *m)
 {
     uint64_t n = 0;
@@ -147,21 +156,58 @@ int ark_cmd_info(int argc, char **argv)
     }
     uint64_t phys = physical_params(&m);
     uint64_t bytes = file_size(path);
+    uint32_t loop_cap = m.hdr.reserved[0] ? m.hdr.reserved[0] : m.hdr.n_loops_max;
     const char *qname = (m.hdr.flags & ARK_FLAG_FP32_ALL) ? "fp32"
                         : ((m.hdr.flags & ARK_FLAG_FP32_IO) ? "mixed" : quant_name(m.hdr.quant));
     printf("{\"event\":\"info\",\"path\":\"%s\",\"bytes\":%" PRIu64
            ",\"physical_params\":%" PRIu64 ",\"virtual_params\":%" PRIu64
            ",\"active_params\":%" PRIu64 ",\"d_model\":%u,\"n_heads\":%u"
            ",\"n_kv_heads\":%u,\"d_ff\":%u,\"layers\":%u,\"loops_max\":%u"
-           ",\"cur_loops\":%u,\"cur_ctx\":%u,\"vocab\":%u,\"quant\":\"%s\""
-           ",\"retention_target\":%.4f,\"train_steps\":%" PRIu64
-           ",\"train_tokens\":%" PRIu64 "}\n",
+           ",\"loops_capacity\":%u,\"cur_loops\":%u,\"cur_ctx\":%u"
+           ",\"vocab\":%u,\"quant\":\"%s\",\"retention_target\":%.4f"
+           ",\"train_steps\":%" PRIu64 ",\"train_tokens\":%" PRIu64 "}\n",
            path, bytes, phys, phys * m.hdr.n_loops_max,
            phys * (m.hdr.cur_loops ? m.hdr.cur_loops : 1u),
            m.hdr.d_model, m.hdr.n_heads, m.hdr.n_kv_heads, m.hdr.d_ff,
-           m.hdr.n_phys_layers, m.hdr.n_loops_max, m.hdr.cur_loops,
+           m.hdr.n_phys_layers, m.hdr.n_loops_max, loop_cap, m.hdr.cur_loops,
            m.hdr.cur_ctx, m.hdr.vocab_size, qname,
            (double)m.hdr.retention_target, m.hdr.train_steps, m.hdr.train_tokens);
+    ark_model_close(&m);
+    return 0;
+}
+
+int ark_cmd_expand(int argc, char **argv)
+{
+    const char *path = opt(argc, argv, "--model", NULL);
+    const char *loops_s = opt(argc, argv, "--loops", NULL);
+    if (!path || !loops_s) {
+        fprintf(stderr, "expand: --model and --loops required\n");
+        return 2;
+    }
+    int loops = atoi(loops_s);
+    ark_model_t m;
+    if (ark_model_open(&m, path, 1) != 0) {
+        printf("{\"event\":\"error\",\"message\":\"open failed\"}\n");
+        return 1;
+    }
+    uint32_t cap = m.hdr.reserved[0] ? m.hdr.reserved[0] : m.hdr.n_loops_max;
+    if (loops < 1 || (uint32_t)loops > cap) {
+        printf("{\"event\":\"error\",\"message\":\"loops outside capacity\"}\n");
+        ark_model_close(&m);
+        return 1;
+    }
+    m.hdr.n_loops_max = (uint32_t)loops;
+    m.hdr.cur_loops = (uint32_t)loops;
+    if (ark_model_flush(&m) != 0) {
+        printf("{\"event\":\"error\",\"message\":\"flush failed\"}\n");
+        ark_model_close(&m);
+        return 1;
+    }
+    uint64_t phys = physical_params(&m);
+    printf("{\"event\":\"expanded\",\"path\":\"%s\",\"loops\":%d"
+           ",\"loops_capacity\":%u,\"physical_params\":%" PRIu64
+           ",\"virtual_params\":%" PRIu64 "}\n",
+           path, loops, cap, phys, phys * (uint64_t)loops);
     ark_model_close(&m);
     return 0;
 }
@@ -205,6 +251,10 @@ int ark_cmd_train(int argc, char **argv)
     int curriculum = !has_flag(argc, argv, "--no-curriculum");
     float lr = (float)atof(opt(argc, argv, "--lr", "0"));
     uint64_t seed = (uint64_t)strtoull(opt(argc, argv, "--seed", "0"), NULL, 10);
+    uint64_t start_step = (uint64_t)strtoull(opt(argc, argv, "--start-step", "0"), NULL, 10);
+    const char *pause_flag = opt(argc, argv, "--pause-flag", NULL);
+    const char *stop_flag = opt(argc, argv, "--stop-flag", NULL);
+    float target_loss = (float)atof(opt(argc, argv, "--target-loss", "0"));
 
     ark_model_t m;
     int rc = ark_model_open(&m, model_path, 1);
@@ -229,6 +279,14 @@ int ark_cmd_train(int argc, char **argv)
     if ((size_t)T >= n_tokens) T = (int)(n_tokens - 1);
     if (lr <= 0.0f) lr = m.hdr.lr > 0.0f ? m.hdr.lr : 0.02f;
     if (seed == 0) seed = m.hdr.rng_seed ^ 0x9E3779B97F4A7C15ULL;
+
+    uint64_t base_steps = m.hdr.train_steps;
+    if (start_step > 0) base_steps = start_step;
+    if (curriculum && stage_steps > 0 && base_steps > 0) {
+        uint64_t advances = base_steps / stage_steps;
+        for (uint64_t i = 0; i < advances && loops < max_loops; ++i) loops *= 2;
+        if (loops > max_loops) loops = max_loops;
+    }
 
     int max_ctx = (int)m.hdr.max_seq;
     if (max_ctx < T) max_ctx = T;
@@ -255,7 +313,7 @@ int ark_cmd_train(int argc, char **argv)
                             (uint64_t)tiles.v[i].row_count;
     }
 
-    int32_t *batch = (int32_t *)malloc((size_t)B * (size_t)T * sizeof(int32_t));
+    int32_t *batch = (int32_t *)malloc((size_t)B * (size_t)max_ctx * sizeof(int32_t));
     if (!batch) {
         printf("{\"event\":\"error\",\"message\":\"batch alloc failed\"}\n");
         ark_tiles_free(&tiles);
@@ -274,24 +332,29 @@ int ark_cmd_train(int argc, char **argv)
     uint64_t tokens_seen = 0;
     float last_loss = 0.0f, last_kl = 0.0f, last_ret = 0.0f;
     int stage = 0;
+    int paused = 0, target_hit = 0;
     static const int stage_ctx[4] = {512, 2048, 8192, 8192};
 
     printf("{\"event\":\"start\",\"model\":\"%s\",\"steps\":%" PRIu64
-           ",\"batch\":%d,\"ctx\":%d,\"loops\":%d,\"lr\":%.6f,\"ram_mb\":%.1f"
-           ",\"tiles\":%zu,\"physical_params\":%" PRIu64 "}\n",
-           model_path, steps, B, T, loops, (double)lr, ark_rss_mb(), tiles.n,
-           physical_params(&m));
+           ",\"start_step\":%" PRIu64 ",\"batch\":%d,\"ctx\":%d,\"loops\":%d"
+           ",\"lr\":%.6f,\"ram_mb\":%.1f,\"tiles\":%zu"
+           ",\"physical_params\":%" PRIu64 "}\n",
+           model_path, steps, base_steps, B, T, loops, (double)lr, ark_rss_mb(),
+           tiles.n, physical_params(&m));
     fflush(stdout);
 
     for (uint64_t step = 1; step <= steps; ++step) {
         if (g_stop) break;
+        if (file_exists(stop_flag)) { g_stop = 1; break; }
+        if (file_exists(pause_flag)) { paused = 1; break; }
 
-        if (curriculum && step > 1 && stage_steps > 0 &&
-            ((step - 1) % stage_steps) == 0 && loops < max_loops) {
+        uint64_t gstep = base_steps + step;
+        if (curriculum && gstep > 1 && stage_steps > 0 &&
+            ((gstep - 1) % stage_steps) == 0 && loops < max_loops) {
             loops *= 2;
             if (loops > max_loops) loops = max_loops;
-            if (stage < 3) stage++;
             T = stage_ctx[stage];
+            if (stage < 3) stage++;
             if (T > max_ctx) T = max_ctx;
             if ((size_t)T >= n_tokens) T = (int)(n_tokens - 1);
             printf("{\"event\":\"stage\",\"stage\":%d,\"loops\":%d,\"ctx\":%d}\n",
@@ -309,10 +372,10 @@ int ark_cmd_train(int argc, char **argv)
 
         float kl = 0.0f, ret = 0.0f;
         float loss = ark_mezo_step(&m, fwd, &tiles, batch, B, T, loops,
-                                   lr, seed, step, &kl, &ret);
+                                   lr, seed, gstep, &kl, &ret);
         if (!isfinite(loss)) loss = 999.0f;
 
-        m.hdr.train_steps = step;
+        m.hdr.train_steps = gstep;
         m.hdr.train_tokens += (uint64_t)B * (uint64_t)(T - 1);
         m.hdr.cur_loops = (uint32_t)loops;
         m.hdr.cur_ctx = (uint32_t)T;
@@ -323,7 +386,7 @@ int ark_cmd_train(int argc, char **argv)
         m.hdr.lr = lr;
         ark_model_flush(&m);
 
-        tokens_seen += (uint64_t)B * (uint64_t)(T - 1);
+        tokens_seen = m.hdr.train_tokens;
         double now = ark_now_sec();
         double dt = now - last;
         if (dt <= 1e-9) dt = 1e-9;
@@ -340,20 +403,27 @@ int ark_cmd_train(int argc, char **argv)
                ",\"ctx\":%d,\"ram_mb\":%.1f,\"tok_s\":%.1f,\"steps_s\":%.2f"
                ",\"disk_mb_s\":%.1f,\"lambda\":%.4f,\"tokens\":%" PRIu64
                ",\"elapsed\":%.2f}\n",
-               step, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
+               gstep, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
                (double)kl, (double)ret, loops, T, ark_rss_mb(), tok_s, steps_s,
                disk_mbs, (double)m.hdr.budget_lambda, tokens_seen,
                now - t0);
         fflush(stdout);
+
+        if (target_loss > 0.0f && loss <= target_loss) {
+            target_hit = 1;
+            break;
+        }
     }
 
     ark_model_flush(&m);
+    const char *final_event = paused ? "paused"
+                             : (g_stop ? "stopped" : "done");
     printf("{\"event\":\"%s\",\"steps\":%" PRIu64 ",\"tokens\":%" PRIu64
            ",\"loss\":%.5f,\"kl\":%.6f,\"retention\":%.4f,\"loops\":%d"
-           ",\"ctx\":%d,\"elapsed\":%.2f,\"ram_mb\":%.1f}\n",
-           g_stop ? "stopped" : "done", m.hdr.train_steps, tokens_seen,
+           ",\"ctx\":%d,\"elapsed\":%.2f,\"ram_mb\":%.1f,\"target_hit\":%d}\n",
+           final_event, m.hdr.train_steps, m.hdr.train_tokens,
            (double)last_loss, (double)last_kl, (double)last_ret, loops, T,
-           ark_now_sec() - t0, ark_rss_mb());
+           ark_now_sec() - t0, ark_rss_mb(), target_hit);
     fflush(stdout);
 
     free(batch);
@@ -461,6 +531,7 @@ static void usage(void)
     printf("usage:\n");
     printf("  arkforge-core create --out FILE --preset tiny|pocket|potato|deep [--vocab N]\n");
     printf("  arkforge-core info --model FILE\n");
+    printf("  arkforge-core expand --model FILE --loops N\n");
     printf("  arkforge-core train --model FILE --tokens FILE --steps N [--ctx N] [--loops N]\n");
     printf("  arkforge-core generate --model FILE --prompt-tokens \"1,2,3\" [--max-tokens N]\n");
 }
@@ -474,6 +545,7 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "create") == 0) return ark_cmd_create(argc, argv);
     if (strcmp(argv[1], "info") == 0) return ark_cmd_info(argc, argv);
+    if (strcmp(argv[1], "expand") == 0) return ark_cmd_expand(argc, argv);
     if (strcmp(argv[1], "train") == 0) return ark_cmd_train(argc, argv);
     if (strcmp(argv[1], "generate") == 0) return ark_cmd_generate(argc, argv);
     usage();
