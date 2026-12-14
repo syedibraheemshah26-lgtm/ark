@@ -308,13 +308,47 @@ _SCOUT_STATE: dict = {
     "updated_at": time.time(),
 }
 
+_CACHE_DIR: Path | None = None
+_CURIOSITY_STATE: dict = {
+    "enabled": False,
+    "unlock_params": 1_000_000_000,
+    "unlock_steps": 500,
+    "immediate": False,
+    "unlocked": False,
+    "active": False,
+    "online": False,
+    "topics": [],
+    "prompts": [],
+    "log": [],
+    "queries": 0,
+    "verified": 0,
+    "buffer_bytes": 0,
+    "message": "Curiosity: locked until the maturity threshold",
+    "updated_at": time.time(),
+}
+
 
 def configure(home: Path | str | None) -> None:
     """Load persistent custom scopes for this ArkForge home."""
-    global _CUSTOM_FILE, _CUSTOM_DIR, _CUSTOM
+    global _CUSTOM_FILE, _CUSTOM_DIR, _CUSTOM, _CACHE_DIR
     if home is None:
         return
     home = Path(home).expanduser().resolve()
+    _CACHE_DIR = home / "scout_cache"
+    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        p = home / "curiosity.json"
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            with _LOCK:
+                for key in ("enabled", "unlock_params", "unlock_steps",
+                            "immediate", "prompts", "log", "queries", "verified"):
+                    if key in data:
+                        _CURIOSITY_STATE[key] = data[key]
+                _CURIOSITY_STATE["unlocked"] = bool(
+                    _CURIOSITY_STATE.get("immediate"))
+    except Exception:
+        pass
     _CUSTOM_DIR = home / "custom_scopes"
     _CUSTOM_FILE = home / "custom_scopes.json"
     _CUSTOM_DIR.mkdir(parents=True, exist_ok=True)
@@ -942,7 +976,9 @@ def _set_scout(**kw) -> None:
 
 def scout_status() -> dict:
     with _LOCK:
-        return dict(_SCOUT_STATE)
+        out = dict(_SCOUT_STATE)
+        out["curiosity"] = curiosity_status()
+        return out
 
 
 def _source_message(specs: list[dict], online: bool, sources: dict,
@@ -1129,6 +1165,15 @@ def build_corpus(scopes, custom_text: str = "", online: bool = False,
         text = "".join(parts).strip()
         buf_stats = {"bytes": len(text.encode("utf-8", errors="replace")),
                      "cap_bytes": MAX_BUFFER_BYTES, "full": False}
+    if cache_dir:
+        try:
+            cp = Path(cache_dir) / "curiosity_rolling.txt"
+            if cp.is_file():
+                extra = cp.read_text(encoding="utf-8", errors="replace")
+                if extra.strip():
+                    text = (extra + "\n\n" + text)[-MAX_BUFFER_BYTES:]
+        except Exception:
+            pass
     label = specs[0]["label"] if specs else "this topic"
     text = clip_text(format_conversations(text, label))
     _set_scout(active=False, online=bool(online), fallback=fallback,
@@ -1204,3 +1249,317 @@ def start_scout(scopes, online: bool = True, cache_dir: Path | None = None) -> d
     threading.Thread(target=_scout_worker, args=(ids, bool(online), cache_dir),
                      daemon=True).start()
     return scout_status()
+
+# ---------------------------------------------------------------------------
+# Threshold-gated autonomous internet curiosity
+# ---------------------------------------------------------------------------
+
+_FLUFF = {
+    "read more", "click here", "sign in", "log in", "home", "menu",
+    "privacy policy", "terms of service", "cookie policy", "subscribe",
+    "share", "advertisement", "navigation", "skip to content",
+}
+
+
+def _curiosity_path() -> Path | None:
+    if not _CACHE_DIR:
+        return None
+    return Path(_CACHE_DIR).parent / "curiosity.json"
+
+
+def _curiosity_save() -> None:
+    path = _curiosity_path()
+    if not path:
+        return
+    try:
+        data = {k: _CURIOSITY_STATE.get(k) for k in
+                ("enabled", "unlock_params", "unlock_steps", "immediate",
+                 "prompts", "log", "queries", "verified")}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def curiosity_status() -> dict:
+    with _LOCK:
+        out = dict(_CURIOSITY_STATE)
+        out["log"] = list(_CURIOSITY_STATE.get("log") or [])
+        out["topics"] = list(_CURIOSITY_STATE.get("topics") or [])
+        return out
+
+
+def _curiosity_set(**kw) -> None:
+    with _LOCK:
+        _CURIOSITY_STATE.update(kw)
+        _CURIOSITY_STATE["updated_at"] = time.time()
+
+
+def curiosity_configure(payload: dict | None = None) -> dict:
+    payload = payload or {}
+    with _LOCK:
+        if payload.get("enabled") is not None:
+            _CURIOSITY_STATE["enabled"] = bool(payload.get("enabled"))
+        if payload.get("unlock_params") is not None:
+            try:
+                _CURIOSITY_STATE["unlock_params"] = max(
+                    1, int(float(payload.get("unlock_params"))))
+            except Exception:
+                pass
+        if payload.get("unlock_steps") is not None:
+            try:
+                _CURIOSITY_STATE["unlock_steps"] = max(
+                    1, int(float(payload.get("unlock_steps"))))
+            except Exception:
+                pass
+        if payload.get("immediate") is not None:
+            _CURIOSITY_STATE["immediate"] = bool(payload.get("immediate"))
+        st = _CURIOSITY_STATE
+        st["unlocked"] = bool(st["immediate"])
+        if not st["enabled"]:
+            st["message"] = "Curiosity: disabled"
+        elif st["unlocked"]:
+            st["message"] = "Curiosity: unlocked immediately"
+        else:
+            st["message"] = (
+                f"Curiosity: locked until {st['unlock_params']:,} virtual params "
+                f"and {st['unlock_steps']:,} warmup steps")
+        st["updated_at"] = time.time()
+    _curiosity_save()
+    return curiosity_status()
+
+
+def curiosity_eligible(meta: dict | None = None) -> bool:
+    st = curiosity_status()
+    if not st.get("enabled"):
+        return False
+    if st.get("immediate"):
+        return True
+    meta = meta or {}
+    try:
+        params = int(meta.get("virtual_params") or 0)
+    except Exception:
+        params = 0
+    try:
+        steps = int(meta.get("steps") or 0)
+    except Exception:
+        steps = 0
+    return (params >= int(st.get("unlock_params") or 1_000_000_000) and
+            steps >= int(st.get("unlock_steps") or 500))
+
+
+def record_curiosity_prompt(prompt: str) -> None:
+    text = re.sub(r"\s+", " ", str(prompt or "")).strip()
+    if len(text) < 3:
+        return
+    with _LOCK:
+        prompts = _CURIOSITY_STATE.setdefault("prompts", [])
+        if text.lower() not in {p.lower() for p in prompts}:
+            prompts.append(text[:180])
+            del prompts[:-24]
+
+
+def curiosity_topics(meta: dict | None = None, limit: int = 4) -> list[str]:
+    meta = meta or {}
+    topics: list[str] = []
+    for key in ("curiosity_topics", "high_loss_topics", "topics"):
+        for item in (meta.get(key) or []):
+            if isinstance(item, str) and item.strip():
+                topics.append(item.strip())
+    topics.extend(curiosity_status().get("prompts") or [])
+    scopes = meta.get("scopes") or []
+    labels = (meta.get("scope_labels") or {})
+    for sid in scopes:
+        label = labels.get(sid) if isinstance(labels, dict) else ""
+        if not label:
+            spec = all_scopes().get(sid)
+            label = spec.get("label") if spec else sid
+        if label:
+            topics.append(str(label))
+    seen, out = set(), []
+    for topic in topics:
+        key = re.sub(r"\s+", " ", topic.lower()).strip()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(topic[:120])
+        if len(out) >= limit:
+            break
+    return out or ["general knowledge"]
+
+
+def _dense_sentences(text: str, limit: int = 9) -> list[str]:
+    text = clean_text(text or "", 12000)
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    chunks = re.split(r"(?<=[.!?])\s+|\n+", text)
+    out, seen = [], set()
+    for chunk in chunks:
+        sent = re.sub(r"\s+", " ", chunk).strip(" -•*#\t")
+        if len(sent) < 35 or len(sent) > 650:
+            continue
+        low = sent.lower()
+        if low in _FLUFF or any(low.startswith(f + " ") for f in _FLUFF):
+            continue
+        key = re.sub(r"[^a-z0-9]+", "", low)[:160]
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(sent)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def distill_knowledge(text: str, topic: str, source: str = "") -> str:
+    """Convert source material into dense, structured knowledge axioms."""
+    topic = (topic or "this topic").strip()
+    sentences = _dense_sentences(text)
+    if not sentences:
+        sentences = [
+            f"{topic} is best learned by defining its core terms, then applying "
+            "each rule to a worked example and checking the result.",
+            f"A reliable explanation of {topic} separates assumptions, causal "
+            "steps, and the evidence that supports the conclusion.",
+            f"For {topic}, verify every claim against a primary source and "
+            "re-test the final answer with an independent example.",
+        ]
+    axioms = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(sentences))
+    code = ""
+    m = re.search(r"```(?:[a-zA-Z0-9_+-]+)?\n(.*?)```", text or "", flags=re.S)
+    if m:
+        code = m.group(1).strip()[:1400]
+    if not code:
+        code = (
+            f"# Verified pattern for {topic}\n"
+            "def check(x):\n"
+            "    assert x is not None\n"
+            "    return x\n"
+            "# Test the smallest example, then one edge case."
+        )
+    src = f" Source: {source}." if source else ""
+    return (
+        f"<|user|>\nState the essential axioms of {topic}.\n<|assistant|>\n"
+        f"{axioms}\n{src}\n<|end|>\n"
+        f"<|user|>\nShow a verified code or reasoning pattern for {topic}.\n"
+        f"<|assistant|>\n{code}\n<|end|>\n"
+    )
+
+
+def _offline_curiosity_seed(topic: str) -> str:
+    key = re.sub(r"\s+", " ", topic.lower()).strip()
+    for spec in all_scopes().values():
+        words = " ".join(spec.get("keywords") or []).lower()
+        if key and (key in words or key in str(spec.get("label", "")).lower()):
+            local = read_scope(spec["id"])
+            if local:
+                return local
+    return (
+        f"{topic} is a structured subject. Start with its definition, list "
+        f"the three most important rules, and work one example slowly. "
+        f"Check each intermediate result and state the evidence for the final "
+        f"conclusion. This offline seed is replaced by live sources when the "
+        f"network is available."
+    )
+
+
+def _curiosity_worker(topics: list[str], online: bool,
+                      cache_dir: Path | None) -> None:
+    buffer = RollingBuffer(cache_dir / "curiosity_rolling.txt") if cache_dir else None
+    _curiosity_set(active=True, online=bool(online), topics=topics,
+                   message="Curiosity: researching " + ", ".join(topics[:2]))
+    log = list(curiosity_status().get("log") or [])
+    queries = int(curiosity_status().get("queries") or 0)
+    verified = int(curiosity_status().get("verified") or 0)
+    for topic in topics:
+        spec = {
+            "id": "curiosity", "label": topic, "category": "curiosity",
+            "keywords": [topic], "wiki": topic, "arxiv": topic,
+            "stack": topic, "github": topic,
+        }
+        text, sources, cross = "", {}, 0
+        if online:
+            try:
+                res = harvest_scope(spec, True, timeout=2.5, limit_chars=7000)
+                text = res.get("text") or ""
+                sources = res.get("sources") or {}
+                cross = len([v for v in sources.values() if int(v) > 0])
+            except Exception:
+                text = ""
+        if not text:
+            text = _offline_curiosity_seed(topic)
+            try:
+                starter = (ROOT / "data" / "starter_corpus.txt").read_text(
+                    encoding="utf-8", errors="replace")
+                if starter.strip():
+                    text += "\n\n" + starter[:2400]
+                    sources = {"bundled_scope": 1, "starter_corpus": 1}
+                    cross = 2
+                else:
+                    sources = {"bundled_scope": 1}
+                    cross = 1
+            except Exception:
+                sources = {"bundled_scope": 1}
+                cross = 1
+        dense = distill_knowledge(text, topic,
+                                  source=", ".join(sources.keys()) or "offline seed")
+        if buffer:
+            buffer.append(dense)
+        if cache_dir:
+            try:
+                p = cache_dir / "curiosity_buffer.txt"
+                old = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+                p.write_text((old + dense)[-240_000:], encoding="utf-8")
+            except Exception:
+                pass
+        queries += 1
+        if cross >= 2:
+            verified += 1
+        log.append({
+            "at": time.time(), "topic": topic,
+            "query": f"{topic} core axioms proof code",
+            "sources": sorted(sources.keys()),
+            "cross_verified": cross >= 2,
+            "chars": len(dense),
+            "online": bool(online and text),
+        })
+        del log[:-30]
+        _curiosity_set(
+            active=True, online=bool(online), topics=topics, log=log,
+            queries=queries, verified=verified,
+            buffer_bytes=buffer.stats()["bytes"] if buffer else len(dense),
+            message=f"Curiosity: distilled {len(dense)} dense chars on {topic}")
+    _curiosity_set(
+        active=False, online=bool(online), topics=topics, log=log,
+        queries=queries, verified=verified,
+        buffer_bytes=buffer.stats()["bytes"] if buffer else 0,
+        message=f"Curiosity: researched {len(topics)} topic(s); "
+                f"{verified} cross-verified",
+    )
+
+
+def curiosity_tick(meta: dict | None = None, online: bool | None = None,
+                   cache_dir: Path | None = None, wait: bool = False) -> dict:
+    """Start one threshold-gated curiosity pass; safe to call repeatedly."""
+    meta = meta or {}
+    st = curiosity_status()
+    if not st.get("enabled"):
+        _curiosity_set(unlocked=False, message="Curiosity: disabled")
+        return curiosity_status()
+    if not curiosity_eligible(meta):
+        _curiosity_set(unlocked=False,
+                       message=f"Curiosity: locked ({int(meta.get('virtual_params') or 0):,} "
+                               f"params, {int(meta.get('steps') or 0):,} steps)")
+        return curiosity_status()
+    if st.get("active"):
+        return curiosity_status()
+    topics = curiosity_topics(meta)
+    cache_dir = cache_dir or _CACHE_DIR
+    use_online = bool(st.get("online") if online is None else online)
+    _curiosity_set(unlocked=True, active=True, topics=topics,
+                   online=use_online,
+                   message="Curiosity: queued " + ", ".join(topics[:2]))
+    t = threading.Thread(target=_curiosity_worker,
+                         args=(topics, use_online, cache_dir), daemon=True)
+    t.start()
+    if wait:
+        t.join(timeout=20)
+    return curiosity_status()

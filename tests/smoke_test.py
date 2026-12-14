@@ -259,9 +259,15 @@ def main() -> int:
         loss = final.get("loss")
         assert loss is not None and math.isfinite(float(loss)), "loss is not finite"
         peak = float(final.get("peak_ram_mb") or final.get("last_ram_mb") or 0)
-        assert peak < 300, f"engine RAM bound exceeded: {peak} MB"
+        assert peak < 150, f"engine RAM bound exceeded: {peak} MB"
+        assert final.get("wave_enabled") is True, final
+        assert int(final.get("wave_jolts") or 0) > 0, final
+        assert int(final.get("wave_tiles") or 0) >= 2, final
+        assert int(final.get("ef_flips") or 0) > 0, final
         print(f"✓ trained 20 steps · loss {float(loss):.4f} · "
-              f"peak engine RAM {peak:.1f} MB")
+              f"peak engine RAM {peak:.1f} MB · "
+              f"{int(final.get('wave_jolts') or 0)} wave jolts / "
+              f"{int(final.get('ef_flips') or 0)} EF flips")
 
         expanded = jreq(base + f"/api/models/{mid}/expand", "POST", {"target_params": "20M"})
         assert expanded["loops_max"] > meta["loops_max"], expanded
@@ -451,8 +457,38 @@ def main() -> int:
         assert scaled["target_cache_mb"] > hw["target_cache_mb"], (scaled, hw)
         restored_hw = jreq(base + "/api/hardware", "POST", {"safe_mode": True})
         assert restored_hw["target_cache_mb"] == 70, restored_hw
+        assert hw.get("wave_enabled") is True and hw.get("wave_hz") == 4, hw
+        wave_off = jreq(base + "/api/hardware", "POST", {"wave_enabled": False})
+        assert wave_off.get("wave_enabled") is False, wave_off
+        wave_on = jreq(base + "/api/hardware", "POST", {
+            "wave_enabled": True, "wave_hz": 8})
+        assert wave_on.get("wave_enabled") is True and wave_on.get("wave_hz") == 8, wave_on
         print(f"✓ hardware: safe {hw['target_cache_mb']} MB → dynamic "
-              f"{scaled['target_cache_mb']} MB at 10% · CPU-only fallback clean")
+              f"{scaled['target_cache_mb']} MB at 10% · CPU-only fallback clean · "
+              f"Wave-Jolt {wave_on['wave_hz']} Hz")
+
+        # Threshold-gated autonomous curiosity: locked below maturity, then
+        # distills an offline, cross-checked dense corpus when unlocked.
+        locked = jreq(base + "/api/curiosity", "POST", {
+            "enabled": True, "unlock_params": 10**12, "unlock_steps": 500,
+            "immediate": False, "virtual_params": 1000, "steps": 5,
+            "run": True, "online": False, "wait": True})
+        assert locked.get("unlocked") is False, locked
+        curious = jreq(base + "/api/curiosity", "POST", {
+            "enabled": True, "unlock_params": 1000, "unlock_steps": 1,
+            "immediate": True, "virtual_params": 5000, "steps": 5,
+            "run": True, "online": False, "wait": True})
+        assert curious.get("unlocked") is True, curious
+        assert int(curious.get("queries") or 0) >= 1, curious
+        assert int(curious.get("buffer_bytes") or 0) > 0, curious
+        assert int(curious.get("verified") or 0) >= 1, curious
+        assert curious.get("log") and "topic" in curious["log"][0], curious
+        assert len(curious["log"][0].get("sources") or []) >= 2, curious
+        scout_payload = jreq(base + "/api/scout")
+        assert "curiosity" in scout_payload, scout_payload
+        jreq(base + "/api/curiosity", "POST", {"enabled": False})
+        print(f"✓ curiosity: locked below threshold → {curious['queries']} query · "
+              f"{curious['buffer_bytes']} dense bytes · cross-check log")
 
         # Readiness metadata is visible before and during training.
         ready = jreq(base + f"/api/models/{tiny['id']}")

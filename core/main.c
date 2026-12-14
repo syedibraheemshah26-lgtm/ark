@@ -74,6 +74,30 @@ static int read_cache_cfg(const char *path, int fallback)
     return value < 0 ? 0 : value;
 }
 
+static void read_wave_cfg(const char *path, int *enabled, float *hz)
+{
+    if (!path || !*path || !enabled || !hz) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strpbrk(line, "=:");
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = line;
+        while (*key == ' ' || *key == '\t') key++;
+        char *end = key + strlen(key);
+        while (end > key && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+        char *val = eq + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        if (strcmp(key, "wave_enabled") == 0)
+            *enabled = atoi(val) ? 1 : 0;
+        else if (strcmp(key, "wave_hz") == 0)
+            *hz = (float)atof(val);
+    }
+    fclose(f);
+}
+
 static uint64_t physical_params(const ark_model_t *m)
 {
     uint64_t n = 0;
@@ -348,12 +372,15 @@ int ark_cmd_train(int argc, char **argv)
     const char *stop_flag = opt(argc, argv, "--stop-flag", NULL);
     const char *threads_cfg = opt(argc, argv, "--threads-cfg", NULL);
     const char *cache_cfg = opt(argc, argv, "--cache-cfg", NULL);
+    const char *wave_cfg = opt(argc, argv, "--wave-cfg", NULL);
     int threads = atoi(opt(argc, argv, "--threads", "0"));
     int hops = atoi(opt(argc, argv, "--hops", "0"));
     int cache_mb = atoi(opt(argc, argv, "--cache-mb", "0"));
     int gpu_enabled = atoi(opt(argc, argv, "--gpu", "0"));
     int vram_mb = atoi(opt(argc, argv, "--vram-mb", "0"));
     float target_loss = (float)atof(opt(argc, argv, "--target-loss", "0"));
+    int wave_enabled = atoi(opt(argc, argv, "--wave", "1"));
+    float wave_hz = (float)atof(opt(argc, argv, "--wave-hz", "4"));
 
     ark_model_t m;
     int rc = ark_model_open(&m, model_path, 1);
@@ -394,6 +421,9 @@ int ark_cmd_train(int argc, char **argv)
     if (cache_mb < 0) cache_mb = 0;
     ark_cache_set_budget(&m, (size_t)cache_mb * 1024u * 1024u);
     ark_gpu_init(gpu_enabled, vram_mb);
+    ark_ef_reset();
+    ark_wave_reset();
+    ark_wave_configure(wave_enabled, wave_hz);
 
     int max_ctx = (int)m.hdr.max_seq;
     if (max_ctx < T) max_ctx = T;
@@ -450,12 +480,14 @@ int ark_cmd_train(int argc, char **argv)
            ",\"physical_params\":%" PRIu64 ",\"threads\":%d,\"hops\":%d"
            ",\"tile_mezo\":0,\"trainer\":\"rls_local\",\"rls\":1"
            ",\"local_analytic\":1,\"mezo_k\":%d,\"tile_refresh\":%d,\"hot_keep\":%.2f"
-           ",\"cache_mb\":%d,\"tile_mb\":%.1f,\"gpu\":%d,\"gpu_backend\":\"%s\"}\n",
+           ",\"cache_mb\":%d,\"tile_mb\":%.1f,\"gpu\":%d,\"gpu_backend\":\"%s\""
+           ",\"wave_enabled\":%d,\"wave_hz\":%.2f}\n",
            model_path, steps, base_steps, B, T, loops, (double)lr, ark_rss_mb(),
            tiles.n, physical_params(&m), threads, hops, ARK_MEZO_K,
            ARK_TILE_REFRESH, 1.0 / (double)ARK_HOT_KEEP_DIV,
            cache_mb, (double)m.tile_bytes / (1024.0 * 1024.0),
-           ark_gpu_active(), ark_gpu_backend());
+           ark_gpu_active(), ark_gpu_backend(),
+           ark_wave_stats().enabled, (double)ark_wave_stats().hz);
     fflush(stdout);
 
     for (uint64_t step = 1; step <= steps; ++step) {
@@ -468,6 +500,19 @@ int ark_cmd_train(int argc, char **argv)
             if (nt != threads) {
                 ark_set_threads(nt);
                 threads = ark_get_threads();
+            }
+        }
+        if (wave_cfg && *wave_cfg) {
+            int we = wave_enabled;
+            float wh = wave_hz;
+            read_wave_cfg(wave_cfg, &we, &wh);
+            if (we != wave_enabled || fabsf(wh - wave_hz) > 1e-4f) {
+                wave_enabled = we;
+                wave_hz = wh;
+                ark_wave_configure(wave_enabled, wave_hz);
+                printf("{\"event\":\"wave\",\"enabled\":%d,\"hz\":%.2f}\n",
+                       wave_enabled, (double)wave_hz);
+                fflush(stdout);
             }
         }
         if (cache_cfg && *cache_cfg) {
@@ -534,6 +579,7 @@ int ark_cmd_train(int argc, char **argv)
         double tok_s = (double)((uint64_t)B * (uint64_t)(T - 1)) / dt;
         double steps_s = 1.0 / dt;
         double disk_mbs = (double)tile_bytes_total * 5.0 / dt / 1e6;
+        ark_wave_stats_t ws = ark_wave_stats();
         printf("{\"event\":\"step\",\"step\":%" PRIu64 ",\"loss\":%.5f"
                ",\"ppl\":%.4f,\"kl\":%.6f,\"retention\":%.4f,\"loops\":%d"
                ",\"ctx\":%d,\"ram_mb\":%.1f,\"tok_s\":%.1f,\"steps_s\":%.2f"
@@ -541,7 +587,9 @@ int ark_cmd_train(int argc, char **argv)
                ",\"elapsed\":%.2f,\"tile\":%d,\"local_loss\":%.6f"
                ",\"hot_pct\":%.4f,\"threads\":%d,\"hops\":%d"
                ",\"trainer\":\"rls_local\",\"cache_mb\":%d,\"cache_used_mb\":%.1f,\"cache_hits\":%llu"
-               ",\"cache_misses\":%llu,\"gpu\":%d}\n",
+               ",\"cache_misses\":%llu,\"gpu\":%d,\"wave_jolts\":%llu,\"wave_tiles\":%llu"
+               ",\"ef_flips\":%llu,\"wave_hz\":%.2f,\"wave_enabled\":%d"
+               ",\"wave_head\":%llu,\"wave_head_delta\":%.6f}\n",
                gstep, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
                (double)kl, (double)ret, loops, T, ark_rss_mb(), tok_s, steps_s,
                disk_mbs, (double)m.hdr.budget_lambda, tokens_seen,
@@ -549,7 +597,11 @@ int ark_cmd_train(int argc, char **argv)
                used_threads, fwd->active_hops,
                cache_mb, (double)ark_cache_used_bytes(&m) / (1024.0 * 1024.0),
                (unsigned long long)m.cache.hits,
-               (unsigned long long)m.cache.misses, ark_gpu_active());
+               (unsigned long long)m.cache.misses, ark_gpu_active(),
+               (unsigned long long)ws.jolts, (unsigned long long)ws.tiles_updated,
+               (unsigned long long)ark_ef_flips(), (double)ws.hz,
+               ws.enabled, (unsigned long long)ws.head_updates,
+               (double)ws.head_delta);
         fflush(stdout);
 
         if (target_loss > 0.0f && loss <= target_loss) {
@@ -563,10 +615,14 @@ int ark_cmd_train(int argc, char **argv)
                              : (g_stop ? "stopped" : "done");
     printf("{\"event\":\"%s\",\"steps\":%" PRIu64 ",\"tokens\":%" PRIu64
            ",\"loss\":%.5f,\"kl\":%.6f,\"retention\":%.4f,\"loops\":%d"
-           ",\"ctx\":%d,\"elapsed\":%.2f,\"ram_mb\":%.1f,\"target_hit\":%d}\n",
+           ",\"ctx\":%d,\"elapsed\":%.2f,\"ram_mb\":%.1f,\"target_hit\":%d"
+           ",\"wave_jolts\":%llu,\"wave_tiles\":%llu,\"ef_flips\":%llu,\"wave_hz\":%.2f}\n",
            final_event, m.hdr.train_steps, m.hdr.train_tokens,
            (double)last_loss, (double)last_kl, (double)last_ret, loops, T,
-           ark_now_sec() - t0, ark_rss_mb(), target_hit);
+           ark_now_sec() - t0, ark_rss_mb(), target_hit,
+           (unsigned long long)ark_wave_stats().jolts,
+           (unsigned long long)ark_wave_stats().tiles_updated,
+           (unsigned long long)ark_ef_flips(), (double)ark_wave_stats().hz);
     fflush(stdout);
 
     free(batch);

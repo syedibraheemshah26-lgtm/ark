@@ -593,6 +593,41 @@
   }
   $("#applyScopesBtn").addEventListener("click", applyScopes);
 
+  // ---------------------------------------------------------------- curiosity
+  function renderCuriosity(c) {
+    if (!c) return;
+    S.curiosity = c;
+    if ($("#curiosityToggle")) $("#curiosityToggle").checked = !!c.enabled;
+    if ($("#curiosityParams") && c.unlock_params) $("#curiosityParams").value = String(c.unlock_params);
+    if ($("#curiositySteps") && c.unlock_steps) $("#curiositySteps").value = c.unlock_steps;
+    if ($("#curiosityImmediate")) $("#curiosityImmediate").checked = !!c.immediate;
+    if ($("#curiosityText")) $("#curiosityText").textContent = c.message || "Curiosity: idle";
+    if ($("#curiosityMeta")) {
+      $("#curiosityMeta").textContent = `${fmtNum(c.queries || 0)} queries · ${fmtNum(c.verified || 0)} verified · ${fmtBytes(c.buffer_bytes || 0)}`;
+    }
+    const log = $("#curiosityLog");
+    if (log) {
+      const rows = (c.log || []).slice(-6).reverse();
+      log.innerHTML = rows.map((r) =>
+        `<div class="curiosity-row"><b>${esc(r.topic || "topic")}</b>` +
+        `<span>${esc(r.query || "")}</span>` +
+        `<em>${esc((r.sources || []).join(", ") || "offline")} · ${r.cross_verified ? "cross-verified" : "single source"} · ${fmtBytes(r.chars || 0)}</em></div>`
+      ).join("") || `<span class="muted">No research yet. The loop unlocks at the maturity threshold.</span>`;
+    }
+  }
+
+  async function saveCuriosity(patch) {
+    try {
+      const c = await api("/api/curiosity", { method: "POST", body: JSON.stringify(patch) });
+      renderCuriosity(c);
+      toast("Curiosity settings updated", "ok");
+    } catch (e) { toast(e.message, "error"); }
+  }
+
+  async function refreshCuriosity() {
+    try { renderCuriosity(await api("/api/curiosity")); } catch (_) { /* optional */ }
+  }
+
   // ---------------------------------------------------------------- training
   function renderScout(scout) {
     const s = scout || S.scout || {};
@@ -726,6 +761,16 @@
     $("#ramHint").textContent = h.safe_mode
       ? `Safe mode locks the engine near ~150 MB. Free RAM now: ${h.available_free_ram_mb || 0} MB.`
       : `Pinning up to ${h.target_cache_mb || 0} MB of hot tiles from ${h.safe_max_ram_mb || 0} MB safe free RAM.`;
+    const wave = $("#waveToggle");
+    const waveHz = $("#waveHz");
+    if (wave) wave.checked = h.wave_enabled !== false;
+    if (waveHz) {
+      waveHz.value = h.wave_hz ?? 4;
+      waveHz.disabled = h.wave_enabled === false;
+      const hz = Number(h.wave_hz) || 4;
+      $("#waveHzOut").textContent = `${hz} Hz / ${Math.round(1000 / hz)}ms`;
+      $("#waveValue").textContent = h.wave_enabled === false ? "off" : `${hz} Hz`;
+    }
     const gpu = $("#gpuToggle");
     gpu.disabled = !h.gpu_detected;
     gpu.checked = !!h.gpu_enabled;
@@ -1320,8 +1365,30 @@
   $("#ramPercent").addEventListener("change", () => {
     saveHardware({ safe_mode: false, ram_percent: +$("#ramPercent").value });
   });
+  $("#waveToggle").addEventListener("change", () => {
+    saveHardware({ wave_enabled: $("#waveToggle").checked });
+  });
+  $("#waveHz").addEventListener("input", () => {
+    const hz = +$("#waveHz").value;
+    $("#waveHzOut").textContent = `${hz} Hz / ${Math.round(1000 / hz)}ms`;
+  });
+  $("#waveHz").addEventListener("change", () => {
+    saveHardware({ wave_enabled: true, wave_hz: +$("#waveHz").value });
+  });
   $("#gpuToggle").addEventListener("change", () => {
     saveHardware({ gpu_enabled: $("#gpuToggle").checked });
+  });
+  $("#curiosityToggle").addEventListener("change", () => {
+    saveCuriosity({ enabled: $("#curiosityToggle").checked });
+  });
+  $("#curiosityParams").addEventListener("change", () => {
+    saveCuriosity({ unlock_params: +$("#curiosityParams").value });
+  });
+  $("#curiositySteps").addEventListener("change", () => {
+    saveCuriosity({ unlock_steps: +$("#curiositySteps").value });
+  });
+  $("#curiosityImmediate").addEventListener("change", () => {
+    saveCuriosity({ immediate: $("#curiosityImmediate").checked });
   });
   $("#vramPercent").addEventListener("input", () => {
     $("#vramPercentOut").textContent = `${$("#vramPercent").value}%`;
@@ -1498,6 +1565,10 @@
     m.threads = ev.threads || m.threads;
     m.active_tile = ev.tile ?? m.active_tile;
     m.hot_pct = ev.hot_pct ?? m.hot_pct;
+    for (const k of ["wave_jolts", "wave_tiles", "ef_flips", "wave_hz"]) {
+      if (ev[k] != null) m[k] = ev[k];
+    }
+    if (ev.curiosity) renderCuriosity(ev.curiosity);
     if (ev.scout) { m.scout = ev.scout; S.scout = ev.scout; }
     m.status = "training";
     const scopeSteps = m.scope_steps || (m.scope_steps = {});
@@ -1527,6 +1598,8 @@
     $("#mCpu").textContent = `cpu ${Math.round(Number(ev.cpu_pct) || 0)}%`;
     $("#mRet").textContent = fmtPct(ev.retention);
     $("#mLambda").textContent = `λ budget ${(Number(ev.lambda) || 0).toFixed(3)}`;
+    $("#mWave").textContent = `${Number(ev.wave_tiles) || 0} tiles`;
+    $("#mFlips").textContent = `${fmtNum(Number(ev.ef_flips) || 0)} flips · ${Number(ev.wave_jolts) || 0} jolts`;
     $("#lossLast").textContent = `loss ${(Number(ev.loss) || 0).toFixed(4)}`;
     $("#speedLast").textContent = `${(Number(ev.tok_s) || 0).toFixed(0)} tok/s`;
     $("#ramLast").textContent = `${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;
@@ -1739,6 +1812,7 @@
       setCore(!!S.health.core_present);
     } catch (_) { setCore(false); }
     try { renderHardware(await api("/api/hardware")); } catch (_) { /* optional */ }
+    refreshCuriosity();
     try {
       const [scopes, models] = await Promise.all([api("/api/scopes"), api("/api/models")]);
       S.scopes = scopes.scopes || [];

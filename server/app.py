@@ -35,7 +35,7 @@ import datasets as ds  # noqa: E402
 import sizing  # noqa: E402
 import tokenizer as tokmod  # noqa: E402
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 CORE = ROOT / "bin" / "arkforge-core"
 WEB = ROOT / "web"
 DEFAULT_HOME = Path(os.environ.get("ARKFORGE_HOME", str(Path.home() / ".arkforge")))
@@ -349,6 +349,8 @@ def hardware_state() -> dict:
         "ram_percent": num("ram_percent", 50, 5, 100),
         "vram_percent": num("vram_percent", 60, 10, 90),
         "gpu_enabled": flag("gpu_enabled", False),
+        "wave_enabled": flag("wave_enabled", True),
+        "wave_hz": num("wave_hz", 4, 1, 20),
     }
 
 
@@ -582,6 +584,9 @@ def hardware_info() -> dict:
         "system_ram_mb": int(total_mb),
         "free_ram_mb": int(avail_mb),
         "gpu_available": bool(gpu.get("gpu_detected")),
+        "wave_enabled": bool(state["wave_enabled"]),
+        "wave_hz": int(state["wave_hz"]),
+        "wave_interval_ms": int(round(1000.0 / max(1, state["wave_hz"]))),
     }
 
 
@@ -602,6 +607,13 @@ def update_hardware(payload: dict) -> dict:
             pass
     if payload.get("gpu_enabled") is not None:
         state["gpu_enabled"] = bool(payload.get("gpu_enabled")) and bool(gpu.get("gpu_detected"))
+    if payload.get("wave_enabled") is not None:
+        state["wave_enabled"] = bool(payload.get("wave_enabled"))
+    if payload.get("wave_hz") is not None:
+        try:
+            state["wave_hz"] = max(1, min(20, int(payload.get("wave_hz"))))
+        except Exception:
+            pass
     if not gpu.get("gpu_detected"):
         state["gpu_enabled"] = False
     base = {
@@ -609,6 +621,8 @@ def update_hardware(payload: dict) -> dict:
         "ram_percent": state["ram_percent"],
         "vram_percent": state["vram_percent"],
         "gpu_enabled": 1 if state["gpu_enabled"] else 0,
+        "wave_enabled": 1 if state["wave_enabled"] else 0,
+        "wave_hz": state["wave_hz"],
     }
     _kv_write(HARDWARE_CFG, base)
     info = hardware_info()
@@ -938,9 +952,23 @@ class Run:
         meta["hot_pct"] = ev.get("hot_pct")
         meta["active_hops"] = ev.get("hops", meta.get("active_hops"))
         meta["threads"] = ev.get("threads", meta.get("threads"))
+        for key in ("wave_jolts", "wave_tiles", "ef_flips", "wave_hz"):
+            if ev.get(key) is not None:
+                meta[key] = ev.get(key)
+        meta["wave_enabled"] = bool(ev.get("wave_enabled", meta.get("wave_enabled", True)))
         scout_now = ds.scout_status()
         if scout_now.get("active"):
             meta["scout"] = scout_now
+        try:
+            if (ds.curiosity_eligible(meta) and
+                    not meta.get("curiosity_ticked")):
+                meta["curiosity_ticked"] = True
+                meta["curiosity"] = ds.curiosity_tick(
+                    meta, online=bool(meta.get("online")), cache_dir=SCOPE_CACHE)
+            elif ds.curiosity_status().get("active"):
+                meta["curiosity"] = ds.curiosity_status()
+        except Exception:
+            pass
         ram = float(ev.get("ram_mb") or 0)
         meta["last_ram_mb"] = ram
         meta["peak_ram_mb"] = max(float(meta.get("peak_ram_mb") or 0), ram)
@@ -981,6 +1009,7 @@ class Run:
                     scout_now = ds.scout_status()
                     if scout_now.get("active"):
                         ev["scout"] = scout_now
+                    ev["curiosity"] = ds.curiosity_status()
 
                 if ev.get("event") == "step":
                     self._on_step(ev)
@@ -1384,6 +1413,12 @@ class Manager:
                     "d_model": info.get("d_model"),
                     "ff": info.get("d_ff"),
                     "loops_max": info.get("loops_max", 1),
+                    "wave_enabled": bool(hardware_info().get("wave_enabled", True)),
+                    "wave_hz": int(hardware_info().get("wave_hz") or 4),
+                    "wave_jolts": 0,
+                    "wave_tiles": 0,
+                    "ef_flips": 0,
+                    "curiosity_enabled": bool(ds.curiosity_status().get("enabled")),
                     "cur_loops": 1,
                     "cur_ctx": train_defaults["ctx"],
                     "retention_target": info.get("retention_target", 0.1),
@@ -1552,6 +1587,9 @@ class Manager:
                 "--stop-flag", str(model_dir(model_id, meta) / "stop.flag"),
                 "--cache-mb", str(int(hw.get("target_cache_mb") or 0)),
                 "--cache-cfg", str(HARDWARE_CFG),
+                "--wave", "1" if hw.get("wave_enabled", True) else "0",
+                "--wave-hz", str(int(hw.get("wave_hz") or 4)),
+                "--wave-cfg", str(HARDWARE_CFG),
             ]
             if hw.get("gpu_detected") and hw.get("gpu_enabled"):
                 cmd += ["--gpu", "1", "--vram-mb", str(int(hw.get("vram_budget_mb") or 0))]
@@ -1572,6 +1610,8 @@ class Manager:
             meta["start_loss"] = meta.get("loss")
             meta["progress_mode"] = mode
             meta["hardware"] = hw
+            meta["wave_enabled"] = bool(hw.get("wave_enabled", True))
+            meta["wave_hz"] = int(hw.get("wave_hz") or 4)
             meta["resume_config"] = {
                 "mode": mode, "ctx": ctx, "loops": loops, "batch": batch,
                 "lr": lr, "stage_steps": stage_steps, "curriculum": curriculum,
@@ -2048,6 +2088,8 @@ class Manager:
 
             tok = load_tokenizer_for(meta)
             prompt = str(payload.get("prompt") or "").strip()
+            if prompt:
+                ds.record_curiosity_prompt(prompt)
             if not prompt:
                 prompt = "The"
             try:
@@ -2326,7 +2368,10 @@ class Handler(BaseHTTPRequestHandler):
                 catalog["scout"] = ds.scout_status()
                 self.send_json(catalog)
             elif path == "/api/scout":
-                self.send_json({"scout": ds.scout_status()})
+                self.send_json({"scout": ds.scout_status(),
+                                "curiosity": ds.curiosity_status()})
+            elif path == "/api/curiosity":
+                self.send_json(ds.curiosity_status())
             elif path in ("/api/browse-folder", "/api/folders"):
                 q = urllib.parse.parse_qs(u.query)
                 raw = (q.get("path") or [None])[0]
@@ -2478,10 +2523,22 @@ class Handler(BaseHTTPRequestHandler):
                              "categories": ds.CATEGORIES, "scout": ds.scout_status()})
                 self.send_json({"scope": spec, "scout": ds.scout_status(),
                                 "catalog": ds.scope_catalog()})
+            elif path == "/api/curiosity":
+                cfg = ds.curiosity_configure(payload)
+                if payload.get("run") or payload.get("tick"):
+                    meta = MANAGER.get_model(
+                        payload.get("id") or payload.get("model_id")) if payload.get("id") else None
+                    cfg = ds.curiosity_tick(
+                        meta or {"virtual_params": payload.get("virtual_params"),
+                                 "steps": payload.get("steps")},
+                        bool(payload.get("online", False)), SCOPE_CACHE,
+                        wait=bool(payload.get("wait")))
+                self.send_json(cfg)
             elif path == "/api/scout/run":
                 self.send_json({"scout": ds.start_scout(
                     payload.get("scopes") or [],
-                    bool(payload.get("online", True)), SCOPE_CACHE)})
+                    bool(payload.get("online", True)), SCOPE_CACHE),
+                    "curiosity": ds.curiosity_status()})
             elif path == "/api/threads":
                 model_id = payload.get("id") or payload.get("model_id")
                 self.send_json(MANAGER.set_threads(model_id, payload))

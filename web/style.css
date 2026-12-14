@@ -1000,3 +1000,11 @@ a { color: inherit; }
   .bubble { max-width: 94%; }
   .chat-feed { max-height: 52vh; }
 }
+
+/* Wave-Jolt + curiosity research log */
+.curiosity-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line, rgba(255,255,255,.08)); }
+.curiosity-log { display: grid; gap: 6px; margin-top: 8px; max-height: 190px; overflow: auto; }
+.curiosity-row { display: grid; gap: 2px; padding: 8px 10px; border-radius: 10px; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.06); }
+.curiosity-row b { font-size: 12px; color: var(--ink, #e9f5ff); }
+.curiosity-row span { font-size: 11px; color: var(--muted, #8ea0b5); }
+.curiosity-row em { font-size: 10px; font-style: normal; color: #38e8ff; }

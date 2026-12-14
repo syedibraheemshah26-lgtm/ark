@@ -242,6 +242,119 @@ void ark_cache_put(ark_model_t *m, int tensor, size_t row0, size_t nrows,
     c->used_bytes += bytes;
 }
 
+/* ------------------------------------------------------------------ */
+/* Error-feedback ternary residual nibbles                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int      tensor;
+    size_t   row0;
+    size_t   rows;
+    size_t   cols;
+    uint8_t *nibble;   /* 4-bit signed residual, two weights per byte */
+} ark_ef_entry_t;
+
+#define ARK_EF_MAX 512
+static ark_ef_entry_t g_ef[ARK_EF_MAX];
+static int g_ef_n = 0;
+static uint64_t g_ef_flips_total = 0;
+
+static int ef_nibble_get(const uint8_t *p, size_t i)
+{
+    uint8_t v = p[i >> 1];
+    int x = (i & 1u) ? (int)(v >> 4) : (int)(v & 15u);
+    return x >= 8 ? x - 16 : x;
+}
+
+static void ef_nibble_set(uint8_t *p, size_t i, int v)
+{
+    if (v > 7) v = 7;
+    if (v < -8) v = -8;
+    uint8_t u = (uint8_t)(v & 15);
+    if (i & 1u)
+        p[i >> 1] = (uint8_t)((p[i >> 1] & 0x0fu) | (u << 4));
+    else
+        p[i >> 1] = (uint8_t)((p[i >> 1] & 0xf0u) | u);
+}
+
+static ark_ef_entry_t *ef_entry(ark_model_t *m, const ark_tile_ref_t *r,
+                                size_t cols)
+{
+    (void)m;
+    for (int i = 0; i < g_ef_n; ++i)
+        if (g_ef[i].tensor == r->tensor && g_ef[i].row0 == r->row_start)
+            return &g_ef[i];
+    if (g_ef_n >= ARK_EF_MAX) return NULL;
+    ark_ef_entry_t *e = &g_ef[g_ef_n++];
+    e->tensor = r->tensor;
+    e->row0 = r->row_start;
+    e->rows = r->row_count;
+    e->cols = cols;
+    size_t n = e->rows * e->cols;
+    e->nibble = (uint8_t *)calloc((n + 1u) / 2u, 1);
+    if (!e->nibble) { --g_ef_n; return NULL; }
+    return e;
+}
+
+void ark_ef_reset(void)
+{
+    for (int i = 0; i < g_ef_n; ++i) free(g_ef[i].nibble);
+    memset(g_ef, 0, sizeof(g_ef));
+    g_ef_n = 0;
+    g_ef_flips_total = 0;
+}
+
+uint64_t ark_ef_flips(void) { return g_ef_flips_total; }
+
+int ark_ef_apply(ark_model_t *m, const ark_tile_ref_t *r,
+                 const float *grad, float lr, uint64_t *flips_out)
+{
+    if (!m || !r || !grad || r->row_count == 0) return -1;
+    ark_tensor_entry_t *t = &m->tensors[r->tensor];
+    size_t cols = ark_tensor_cols(t);
+    if (cols == 0) return -1;
+    if (t->quant == ARK_Q_FP32) {
+        float *w = ark_tensor_f32(m, t);
+        if (!w) return -1;
+        float *base = w + (size_t)r->row_start * cols;
+        for (size_t i = 0; i < (size_t)r->row_count * cols; ++i)
+            base[i] -= lr * grad[i];
+        ark_cache_drop_tensor(m, r->tensor);
+        return 0;
+    }
+    ark_ef_entry_t *e = ef_entry(m, r, cols);
+    if (!e) return -1;
+    size_t stride = ark_row_stride((int)t->quant, cols);
+    uint8_t *rows = m->map + t->data_off + (size_t)r->row_start * stride;
+    int lo = ark_code_min((int)t->quant);
+    int hi = ark_code_max((int)t->quant);
+    uint64_t flips = 0;
+    for (size_t rr = 0; rr < r->row_count; ++rr) {
+        uint8_t *rp = rows + rr * stride;
+        float sc = ark_row_scale(m, t, r->row_start + rr);
+        for (size_t c = 0; c < cols; ++c) {
+            size_t k = rr * cols + c;
+            int code = ark_unpack_code(rp, (int)t->quant, c);
+            float g = grad[k] * lr;
+            if (g > 8.0f) g = 8.0f;
+            if (g < -8.0f) g = -8.0f;
+            int res = ef_nibble_get(e->nibble, k) + (int)lrintf(g * 8.0f);
+            while (res >= 4 && code < hi) { code++; res -= 8; flips++; }
+            while (res <= -4 && code > lo) { code--; res += 8; flips++; }
+            if (res > 7) res = 7;
+            if (res < -8) res = -8;
+            ef_nibble_set(e->nibble, k, res);
+            if (code != ark_unpack_code(rp, (int)t->quant, c))
+                ark_pack_code(rp, (int)t->quant, c, code);
+            (void)sc;
+        }
+    }
+    g_ef_flips_total += flips;
+    if (flips_out) *flips_out = flips;
+    ark_cache_drop_tensor(m, r->tensor);
+    return 0;
+}
+
 void ark_cache_drop_tensor(ark_model_t *m, int tensor)
 {
     if (!m) return;

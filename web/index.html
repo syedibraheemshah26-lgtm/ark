@@ -119,6 +119,25 @@
               <label class="online-check"><input type="checkbox" id="trainOnline"> Auto-fetch fresh examples</label>
               <span class="hint" id="scopeStatus"></span>
             </div>
+            <div class="curiosity-box">
+              <label class="online-check"><input type="checkbox" id="curiosityToggle"> Autonomous Live Internet Learning</label>
+              <div class="hw-row">
+                <div><label for="curiosityParams">Unlock at virtual params</label>
+                  <select id="curiosityParams">
+                    <option value="500000000">500M</option>
+                    <option value="1000000000" selected>1B</option>
+                    <option value="2000000000">2B</option>
+                    <option value="10000000000">10B</option>
+                  </select>
+                </div>
+                <div><label for="curiositySteps">Warmup steps</label>
+                  <input type="number" id="curiositySteps" min="1" max="100000" value="500">
+                </div>
+                <label class="online-check"><input type="checkbox" id="curiosityImmediate"> Unlock immediately</label>
+              </div>
+              <div class="scout-feed" id="curiosityFeed"><span class="scout-dot"></span><span id="curiosityText">Curiosity: locked</span><b id="curiosityMeta"></b></div>
+              <div class="curiosity-log" id="curiosityLog"></div>
+            </div>
             <details class="custom-data">
               <summary>Custom text / upload</summary>
               <div class="dropzone" id="dropzone">
@@ -168,6 +187,14 @@
             <span class="hint" id="hwLiveLabel">live</span>
           </div>
           <label class="online-check"><input type="checkbox" id="safeModeToggle" checked> Default Safe Mode (~150 MB RAM)</label>
+          <label class="online-check"><input type="checkbox" id="waveToggle" checked> Default Wave-Jolt Frequency (4 Hz / 250ms)</label>
+          <div class="hw-row">
+            <div><label for="waveHz">Wave-Jolt frequency <output id="waveHzOut">4 Hz / 250ms</output></label>
+              <input type="range" id="waveHz" min="1" max="20" step="1" value="4">
+            </div>
+            <div class="hw-value"><span>Global pulse</span><b id="waveValue">—</b></div>
+          </div>
+          <p class="tiny-note" id="waveHint">Task C fires a global error pulse backward across the 1D resonant tile chain. Error-feedback ternary nibbles absorb fine updates between bit flips.</p>
           <div class="hw-row">
             <div><label for="ramPercent">Dynamic RAM cache <output id="ramPercentOut">50%</output></label>
               <input type="range" id="ramPercent" min="5" max="100" step="5" value="50">
@@ -319,6 +346,7 @@
           <div class="metric"><label>Throughput</label><b id="mTok">—</b><span id="mSteps">— steps/s</span></div>
           <div class="metric"><label>Engine RAM</label><b id="mRam">—</b><span id="mDisk">disk —</span><span id="mCpu">cpu —</span></div>
           <div class="metric"><label>Retention</label><b id="mRet">—</b><span id="mLambda">λ budget —</span></div>
+          <div class="metric"><label>Wave-Jolt</label><b id="mWave">—</b><span id="mFlips">flips —</span></div>
         </div>
 
         <div class="chart-card">

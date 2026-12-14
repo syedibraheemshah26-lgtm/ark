@@ -14,7 +14,7 @@
 #include <string.h>
 #include <math.h>
 
-#define ARK_VERSION "1.6.0"
+#define ARK_VERSION "1.7.0"
 #define ARK_MAGIC "ARKMDL01"
 #define ARK_MAX_TENSORS 2048
 #define ARK_NAME_LEN 32
@@ -210,6 +210,40 @@ void ark_cache_put(ark_model_t *m, int tensor, size_t row0, size_t nrows,
                    size_t cols, const int8_t *data);
 void ark_cache_drop_tensor(ark_model_t *m, int tensor);
 size_t ark_cache_used_bytes(const ark_model_t *m);
+
+/* Error-feedback ternary accumulator (4-bit residual nibble per weight). */
+int  ark_ef_apply(ark_model_t *m, const ark_tile_ref_t *r,
+                  const float *grad, float lr, uint64_t *flips_out);
+uint64_t ark_ef_flips(void);
+void ark_ef_reset(void);
+
+/* Global Wave-Jolt state. */
+typedef struct {
+    int      enabled;
+    float    hz;
+    double   interval;
+    double   last_time;
+    uint64_t jolts;
+    uint64_t tiles_updated;
+    uint64_t flips;
+    uint64_t head_updates;
+    float    head_delta;
+    float    delta_norm;
+    float    last_loss;
+    int      last_tile;
+} ark_wave_stats_t;
+
+void ark_wave_configure(int enabled, float hz);
+void ark_wave_reset(void);
+ark_wave_stats_t ark_wave_stats(void);
+void ark_wave_set_summary(const float *x, int d);
+void ark_wave_set_delta(const float *delta, int d);
+void ark_wave_record(ark_model_t *m, const ark_tile_ref_t *r,
+                     const float *x, int d);
+int  ark_wave_jolt(ark_model_t *m, ark_tile_list_t *tiles,
+                   uint64_t step, float lr);
+int  ark_wave_tick(ark_model_t *m, ark_tile_list_t *tiles,
+                   uint64_t step, float lr);
 double ark_rss_mb(void);
 double ark_now_sec(void);
 uint64_t ark_unix_time(void);

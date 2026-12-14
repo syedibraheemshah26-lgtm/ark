@@ -10,6 +10,12 @@ physical weights on disk  ──mmap──▶  2 MB tile  ──▶  ping-pong b
                                       └──────── prefetch next tile ──────────┘
 ```
 
+### New in 1.7: Wave-Jolt, error-feedback ternary, and autonomous curiosity
+
+- **Task C — Electric Monks global Wave-Jolt.** A tiny 1D resonant chain (under 2 MB) carries a learned error pulse backward across the active tile chain at a configurable cadence (default **4 Hz / 250 ms**). Loose layers that are not in the current local tile still receive a coherent global update, so depth stays synchronized without a full backward graph. The hardware card has a checkbox and a 1–20 Hz unlockable slider; the C engine reloads `hardware.cfg` between steps, so changes apply live.
+- **Error-feedback ternary weights.** Packed `{-1, 0, +1}` tiles keep a signed residual nibble per weight. Small gradients accumulate in the residual and only flip a ternary weight when the residual crosses the decision boundary, giving near-FP16 update precision with a 1.58-bit file. Live telemetry reports the cumulative **EF flips**.
+- **Threshold-gated autonomous curiosity.** Enable **Autonomous Live Internet Learning** in the data card. Below the configured virtual-parameter and warmup-step threshold it stays locked; after crossing it, it turns unanswered/high-loss prompts and active scopes into targeted queries, cross-checks public sources, distills dense axioms plus a verified code/reasoning pattern, and streams the result into the rolling 20 MB training buffer. If the network is unavailable it uses the bundled offline seed and still records a cross-check log.
+
 ---
 
 ## Quickstart (2 steps)
@@ -123,6 +129,7 @@ You choose the **virtual parameter target**; ArkForge solves for the physical sh
 ### Hardware budgets, live test chat, and safe model moves
 
 - **Dynamic RAM cache slider.** Safe Mode keeps the engine near 150 MB. Uncheck it and drag the percentage slider (5–100%) to let ArkForge pin unpacked hot weight tiles in spare RAM. The server writes `hardware.cfg`; the running C engine reads `cache_mb` between steps, so the budget changes without restarting training.
+- **Wave-Jolt controls.** The hardware card exposes a default **Wave-Jolt frequency** checkbox and a 1–20 Hz slider. The same `hardware.cfg` is reloaded by the C engine each step, so a change takes effect mid-run without restarting. Telemetry shows jolt count, tiles touched, and error-feedback flips.
 - **GPU/VRAM detection.** ArkForge probes `nvidia-smi`, ROCm, OpenCL, macOS Metal, and Windows display adapters. When a runtime is found, the checkbox and VRAM percentage slider unlock; when no compatible GPU exists, the controls stay safely disabled and training remains CPU-only. The C engine uses optional `dlopen`/`LoadLibrary` runtime hooks and never hard-links CUDA or OpenCL.
 - **Live mid-training test chat.** Chat with a model while it trains. ArkForge cooperatively pauses at the next step boundary, generates from the current weights, then automatically resumes the same training session. The readiness badge explains whether the model is in Baby Stage (<25 steps), Early Babble (<250), Forming Patterns (<2,000), or a Coherent Specialist. A **25 Quick Warmup Steps** button gets a new model out of random-character territory. The chat context selector offers 4K, 16K, and 64K token windows.
 - **Safe model relocation.** **Move to Another Folder / Drive** computes the exact total size of every file in the model folder, checks destination free space before touching anything, pauses training, streams files with SHA-256 verification, updates the local registry, removes the old copy, and resumes training from the new drive. A move is blocked when the destination does not have enough space.

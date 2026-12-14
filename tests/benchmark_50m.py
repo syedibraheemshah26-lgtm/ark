@@ -92,7 +92,10 @@ def main() -> int:
         elapsed = float(done.get("elapsed") or wall)
         per_step = elapsed / 10.0
         assert per_step < 0.8, f"step too slow: {per_step:.3f}s"
-        assert float(done.get("peak_ram_mb") or 0) < 300, done
+        assert float(done.get("peak_ram_mb") or 0) < 150, done
+        assert int(done.get("wave_jolts") or 0) > 0, done
+        assert int(done.get("wave_tiles") or 0) >= 2, done
+        assert int(done.get("ef_flips") or 0) > 0, done
 
         hist = [float(v) for _, v in (done.get("loss_history") or [])]
         assert len(hist) >= 10, hist
@@ -117,7 +120,9 @@ def main() -> int:
               f"{model['disk_bytes']/1024/1024:.2f} MB disk · "
               f"{per_step:.3f}s/step ({done.get('tok_s')} tok/s) · "
               f"{done.get('peak_ram_mb')} MB peak RAM · "
-              f"loss {hist[0]:.3f} -> {hist[-1]:.3f}")
+              f"loss {hist[0]:.3f} -> {hist[-1]:.3f} · "
+              f"{done.get('wave_jolts')} jolts / "
+              f"{done.get('ef_flips')} EF flips")
         return 0
     except Exception as exc:
         print(f"FAIL 50M benchmark: {exc}", file=sys.stderr)
