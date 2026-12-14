@@ -106,6 +106,69 @@
     return Math.round(1000 * ((Math.log10(Math.max(1e6, n)) - min) / (max - min)));
   }
 
+  const HORIZON_MIN = 1_000_000;
+  const HORIZON_MAX = 50_000_000_000_000;
+  const HORIZON_SAT = 15_000_000_000_000;
+  function fmtTokens(n) {
+    n = Number(n) || 0;
+    if (n >= 1e12) return (n / 1e12).toFixed(2) + "T";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    return String(Math.round(n));
+  }
+  function logLerp(lo, hi, t) {
+    t = clamp(t, 0, 1);
+    return Math.round(Math.exp(Math.log(lo) + (Math.log(hi) - Math.log(lo)) * t));
+  }
+  function frontierTokens(params) {
+    const p = Math.max(1, Number(params) || 1);
+    let n;
+    if (p <= 100_000_000) {
+      n = logLerp(500_000_000, 50_000_000_000,
+        (Math.log(Math.max(p, 1e6)) - Math.log(1e6)) / (Math.log(1e8) - Math.log(1e6)));
+    } else if (p <= 500_000_000) {
+      n = logLerp(50_000_000_000, 250_000_000_000,
+        (Math.log(p) - Math.log(1e8)) / (Math.log(5e8) - Math.log(1e8)));
+    } else if (p <= 10_000_000_000) {
+      n = logLerp(250_000_000_000, HORIZON_SAT,
+        (Math.log(p) - Math.log(5e8)) / (Math.log(1e10) - Math.log(5e8)));
+    } else {
+      n = HORIZON_SAT;
+    }
+    return Math.max(HORIZON_MIN, Math.min(HORIZON_MAX, n));
+  }
+  function parseTokenBudget(v) {
+    const s = String(v ?? "").trim().toLowerCase().replace(/,/g, "").replace(/_/g, "");
+    const m = s.match(/^([0-9]*\.?[0-9]+)\s*([kmbt]?)$/);
+    if (!m) return 1_000_000_000;
+    const mult = { "": 1, k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[m[2]];
+    return Math.max(HORIZON_MIN, Math.min(HORIZON_MAX, Math.round(parseFloat(m[1]) * mult)));
+  }
+  function horizonLabel(tokens) {
+    return `Auto-Horizon: ${fmtTokens(tokens)} Tokens${tokens >= HORIZON_SAT ? " (Frontier Match)" : ""}`;
+  }
+  function updateHorizonUI() {
+    const auto = $("#autoHorizon")?.checked !== false;
+    const manual = $("#manualHorizonWrap");
+    if (manual) manual.hidden = auto;
+    if ($("#manualHorizonSlider")) $("#manualHorizonSlider").disabled = auto;
+    if ($("#manualHorizonInput")) $("#manualHorizonInput").disabled = auto;
+    const params = Number(S.selected?.virtual_params || S.selected?.target_params || 1_000_000);
+    if ($("#horizonLive")) $("#horizonLive").textContent = horizonLabel(frontierTokens(params));
+    if (!auto && $("#manualHorizonInput") && $("#manualHorizonOut")) {
+      const n = parseTokenBudget($("#manualHorizonInput").value);
+      $("#manualHorizonOut").textContent = `${fmtTokens(n)} Tokens`;
+    }
+  }
+  function manualSliderToTokens(v) {
+    const t = clamp(Number(v) / 1000, 0, 1);
+    return Math.round(HORIZON_MIN * Math.pow(HORIZON_MAX / HORIZON_MIN, t));
+  }
+  function tokensToManualSlider(n) {
+    const t = Math.log(Math.max(HORIZON_MIN, n) / HORIZON_MIN) / Math.log(HORIZON_MAX / HORIZON_MIN);
+    return Math.round(clamp(t, 0, 1) * 1000);
+  }
+
   async function api(path, opts = {}) {
     const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
     let data = {};
@@ -666,6 +729,12 @@
       $("#targetLoss").value = m.target_loss || 1.8;
       $("#lossTargetWrap").hidden = $("#trainMode").value !== "target_loss";
       $("#sessionHint").textContent = $("#trainMode").selectedOptions[0]?.textContent || "Train smoothly until you pause";
+      if (m.auto_horizon !== undefined) $("#autoHorizon").checked = !!m.auto_horizon;
+      if (m.target_tokens && !$("#autoHorizon").checked) {
+        $("#manualHorizonInput").value = fmtTokens(m.target_tokens);
+        $("#manualHorizonSlider").value = tokensToManualSlider(m.target_tokens);
+      }
+      updateHorizonUI();
     }
 
     const st = m.status || "ready";
@@ -795,7 +864,8 @@
   function renderStatusStrip(m) {
     const scopes = (m.scopes || []).map(scopeLabel).join(" + ") || "none";
     const ram = m.last_ram_mb ? `${Number(m.last_ram_mb).toFixed(1)} MB` : (m.ram_estimate_mb ? `~${m.ram_estimate_mb} MB` : "—");
-    $("#statusStrip").innerHTML = `Target: <b>${esc(m.target_label || fmtNum(m.virtual_params))}</b> &nbsp;•&nbsp; Learning: <b>${esc(scopes)}</b> &nbsp;•&nbsp; Depth: <b>${m.loops_max || 1}× folded</b> &nbsp;•&nbsp; Hops: <b>${m.active_hops || 16}</b> &nbsp;•&nbsp; RAM: <b>${esc(ram)}</b>`;
+    const horizon = m.horizon?.short_label || (m.target_tokens ? fmtTokens(m.target_tokens) : "—");
+    $("#statusStrip").innerHTML = `Target: <b>${esc(m.target_label || fmtNum(m.virtual_params))}</b> &nbsp;•&nbsp; Horizon: <b>${esc(horizon)} tokens</b> &nbsp;•&nbsp; Learning: <b>${esc(scopes)}</b> &nbsp;•&nbsp; Depth: <b>${m.loops_max || 1}× folded</b> &nbsp;•&nbsp; Hops: <b>${m.active_hops || 16}</b> &nbsp;•&nbsp; RAM: <b>${esc(ram)}</b>`;
   }
 
   function renderScopeProgress(m) {
@@ -843,12 +913,15 @@
     if (!S.selected) return;
     if (S.scopeDirty) { toast("Apply or discard scope changes first", "error"); return; }
     const mode = $("#trainMode").value;
+    const auto = $("#autoHorizon").checked;
     const body = {
       id: S.selected.id,
       mode,
       loops: +$("#startLoops").value || 1,
       ctx: +$("#trainCtx").value || 256,
+      auto_horizon: auto,
     };
+    if (!auto) body.target_tokens = parseTokenBudget($("#manualHorizonInput").value);
     if (mode === "target_loss") body.target_loss = +$("#targetLoss").value || 1.8;
     api("/api/train/start", { method: "POST", body: JSON.stringify(body) })
       .then(() => { toast("Training started", "ok"); refreshModels(); })
@@ -862,7 +935,9 @@
   }
   function doResume() {
     const mode = $("#trainMode").value;
-    const body = { id: S.selected.id, mode, loops: +$("#startLoops").value || 1, ctx: +$("#trainCtx").value || 256 };
+    const auto = $("#autoHorizon").checked;
+    const body = { id: S.selected.id, mode, loops: +$("#startLoops").value || 1, ctx: +$("#trainCtx").value || 256, auto_horizon: auto };
+    if (!auto) body.target_tokens = parseTokenBudget($("#manualHorizonInput").value);
     if (mode === "target_loss") body.target_loss = +$("#targetLoss").value || 1.8;
     api("/api/train/resume", { method: "POST", body: JSON.stringify(body) })
       .then(() => { toast("Training resumed", "ok"); refreshModels(); })
@@ -886,6 +961,18 @@
   $("#trainMode").addEventListener("change", () => {
     $("#lossTargetWrap").hidden = $("#trainMode").value !== "target_loss";
     $("#sessionHint").textContent = $("#trainMode").selectedOptions[0]?.textContent || "";
+  });
+  $("#autoHorizon").addEventListener("change", updateHorizonUI);
+  $("#manualHorizonSlider").addEventListener("input", () => {
+    const n = manualSliderToTokens($("#manualHorizonSlider").value);
+    $("#manualHorizonInput").value = fmtTokens(n);
+    $("#manualHorizonOut").textContent = `${fmtTokens(n)} Tokens`;
+  });
+  $("#manualHorizonInput").addEventListener("change", () => {
+    const n = parseTokenBudget($("#manualHorizonInput").value);
+    $("#manualHorizonInput").value = fmtTokens(n);
+    $("#manualHorizonSlider").value = tokensToManualSlider(n);
+    $("#manualHorizonOut").textContent = `${fmtTokens(n)} Tokens`;
   });
 
   // ---------------------------------------------------------------- expand
@@ -1565,7 +1652,9 @@
     m.threads = ev.threads || m.threads;
     m.active_tile = ev.tile ?? m.active_tile;
     m.hot_pct = ev.hot_pct ?? m.hot_pct;
-    for (const k of ["wave_jolts", "wave_tiles", "ef_flips", "wave_hz"]) {
+    for (const k of ["wave_jolts", "wave_tiles", "ef_flips", "wave_hz",
+      "wave_forward_pulses", "wave_backward_pulses", "wave_bins",
+      "wave_importance", "wave_bin_spread", "ff_subchunks", "ff_skipped", "ff_tokens"]) {
       if (ev[k] != null) m[k] = ev[k];
     }
     if (ev.curiosity) renderCuriosity(ev.curiosity);
@@ -1598,8 +1687,8 @@
     $("#mCpu").textContent = `cpu ${Math.round(Number(ev.cpu_pct) || 0)}%`;
     $("#mRet").textContent = fmtPct(ev.retention);
     $("#mLambda").textContent = `λ budget ${(Number(ev.lambda) || 0).toFixed(3)}`;
-    $("#mWave").textContent = `${Number(ev.wave_tiles) || 0} tiles`;
-    $("#mFlips").textContent = `${fmtNum(Number(ev.ef_flips) || 0)} flips · ${Number(ev.wave_jolts) || 0} jolts`;
+    $("#mWave").textContent = `${Number(ev.wave_tiles) || 0} tiles · ${Number(ev.wave_bins) || 8} bins`;
+    $("#mFlips").textContent = `${fmtNum(Number(ev.ef_flips) || 0)} flips · ${Number(ev.wave_jolts) || 0} jolts · f/b ${Number(ev.wave_forward_pulses) || 0}/${Number(ev.wave_backward_pulses) || 0} · ff ${Number(ev.ff_skipped) || 0}/${Number(ev.ff_subchunks) || 0}`;
     $("#lossLast").textContent = `loss ${(Number(ev.loss) || 0).toFixed(4)}`;
     $("#speedLast").textContent = `${(Number(ev.tok_s) || 0).toFixed(0)} tok/s`;
     $("#ramLast").textContent = `${(Number(ev.ram_mb) || 0).toFixed(1)} MB`;

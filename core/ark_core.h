@@ -217,7 +217,9 @@ int  ark_ef_apply(ark_model_t *m, const ark_tile_ref_t *r,
 uint64_t ark_ef_flips(void);
 void ark_ef_reset(void);
 
-/* Global Wave-Jolt state. */
+/* Global Wave-Jolt state.  Summaries are 8 positional sub-chunks so token
+   order survives folding and streaming. */
+#define ARK_WAVE_BINS 8
 typedef struct {
     int      enabled;
     float    hz;
@@ -227,9 +229,17 @@ typedef struct {
     uint64_t tiles_updated;
     uint64_t flips;
     uint64_t head_updates;
+    uint64_t forward_pulses;
+    uint64_t backward_pulses;
+    uint64_t subchunks;
+    uint64_t skipped;
+    uint64_t fastforward_tokens;
     float    head_delta;
     float    delta_norm;
+    float    importance;
+    float    bin_spread;
     float    last_loss;
+    int      bins;
     int      last_tile;
 } ark_wave_stats_t;
 
@@ -238,13 +248,18 @@ void ark_wave_reset(void);
 ark_wave_stats_t ark_wave_stats(void);
 void ark_wave_set_summary(const float *x, int d);
 void ark_wave_set_delta(const float *delta, int d);
+void ark_wave_set_sequence(const float *feat, int n, int d, int T);
 void ark_wave_record(ark_model_t *m, const ark_tile_ref_t *r,
                      const float *x, int d);
+void ark_wave_record_bin(ark_model_t *m, const ark_tile_ref_t *r,
+                         const float *x, int d, int bin);
 int  ark_wave_jolt(ark_model_t *m, ark_tile_list_t *tiles,
                    uint64_t step, float lr);
 int  ark_wave_tick(ark_model_t *m, ark_tile_list_t *tiles,
                    uint64_t step, float lr);
 double ark_rss_mb(void);
+int    ark_seq_bin(int index, int count);
+void   ark_seq_bin_accumulate(float *bins, const float *x, int d, int bin);
 double ark_now_sec(void);
 uint64_t ark_unix_time(void);
 

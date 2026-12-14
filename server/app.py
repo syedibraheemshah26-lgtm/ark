@@ -113,10 +113,21 @@ def configure(home: Path) -> None:
 
 
 def atomic_json(path: Path, obj: dict) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2, sort_keys=True)
-    os.replace(tmp, path)
+    # Unique temp names prevent the telemetry reader and stop handler from
+    # racing on the same .tmp path during a fast start/stop cycle.
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}."
+        f"{int(time.time() * 1_000_000)}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def read_json(path: Path, default=None):
@@ -952,7 +963,10 @@ class Run:
         meta["hot_pct"] = ev.get("hot_pct")
         meta["active_hops"] = ev.get("hops", meta.get("active_hops"))
         meta["threads"] = ev.get("threads", meta.get("threads"))
-        for key in ("wave_jolts", "wave_tiles", "ef_flips", "wave_hz"):
+        for key in ("wave_jolts", "wave_tiles", "ef_flips", "wave_hz",
+                    "wave_forward_pulses", "wave_backward_pulses",
+                    "wave_bins", "wave_importance", "wave_bin_spread", "ff_subchunks",
+                    "ff_skipped", "ff_tokens"):
             if ev.get(key) is not None:
                 meta[key] = ev.get(key)
         meta["wave_enabled"] = bool(ev.get("wave_enabled", meta.get("wave_enabled", True)))
@@ -1419,6 +1433,10 @@ class Manager:
                     "wave_tiles": 0,
                     "ef_flips": 0,
                     "curiosity_enabled": bool(ds.curiosity_status().get("enabled")),
+                    "auto_horizon": True,
+                    "frontier_horizon": sizing.frontier_horizon(virt),
+                    "horizon": sizing.frontier_horizon(virt),
+                    "target_tokens": sizing.frontier_horizon(virt)["tokens"],
                     "cur_loops": 1,
                     "cur_ctx": train_defaults["ctx"],
                     "retention_target": info.get("retention_target", 0.1),
@@ -1552,6 +1570,41 @@ class Manager:
             lr = float(pick("lr", 0.0005))
             stage_steps = int(pick("stage_steps", 100))
             curriculum = bool(pick("curriculum", False))
+            auto_horizon = payload.get("auto_horizon")
+            if isinstance(auto_horizon, str):
+                auto_horizon = auto_horizon.strip().lower() in (
+                    "1", "true", "yes", "on", "auto")
+            manual_tokens = payload.get("target_tokens", payload.get("token_horizon"))
+            horizon = None
+            if auto_horizon is not None or manual_tokens is not None:
+                auto_horizon = bool(auto_horizon) if auto_horizon is not None else False
+                if auto_horizon:
+                    horizon = sizing.frontier_horizon(
+                        int(meta.get("virtual_params") or meta.get("target_params") or 1))
+                else:
+                    parsed = sizing.parse_token_budget(
+                        manual_tokens,
+                        default=int(meta.get("target_tokens") or 0) or None)
+                    if parsed is None:
+                        horizon = sizing.frontier_horizon(
+                            int(meta.get("virtual_params") or meta.get("target_params") or 1))
+                        auto_horizon = True
+                    else:
+                        horizon = sizing.frontier_horizon(
+                            int(meta.get("virtual_params") or meta.get("target_params") or 1))
+                        horizon = dict(horizon)
+                        horizon.update({
+                            "tokens": parsed,
+                            "label": f"{sizing.fmt_tokens(parsed)} Tokens",
+                            "short_label": sizing.fmt_tokens(parsed),
+                            "curve": "manual token horizon",
+                            "frontier_match": parsed >= sizing.FRONTIER_SATURATION,
+                        })
+                steps = sizing.steps_for_tokens(
+                    int(horizon["tokens"]), max(1, batch), max(2, ctx))
+                target_steps = int(meta.get("steps") or 0) + steps
+                if mode == "target_loss":
+                    target_steps = None
             threads = max(1, min(CPU_MAX, int(pick("threads", DEFAULT_THREADS) or DEFAULT_THREADS)))
             hops = max(1, min(sizing.MAX_ACTIVE_HOPS, int(pick("hops", sizing.DEFAULT_HOPS) or sizing.DEFAULT_HOPS)))
             start_step = int(meta.get("steps") or 0)
@@ -1612,11 +1665,16 @@ class Manager:
             meta["hardware"] = hw
             meta["wave_enabled"] = bool(hw.get("wave_enabled", True))
             meta["wave_hz"] = int(hw.get("wave_hz") or 4)
+            meta["auto_horizon"] = bool(auto_horizon) if horizon else False
+            meta["target_tokens"] = int(horizon["tokens"]) if horizon else meta.get("target_tokens")
+            meta["horizon"] = horizon
             meta["resume_config"] = {
                 "mode": mode, "ctx": ctx, "loops": loops, "batch": batch,
                 "lr": lr, "stage_steps": stage_steps, "curriculum": curriculum,
                 "threads": threads, "hops": hops,
                 "target_loss": target_loss, "steps": steps,
+                "auto_horizon": meta["auto_horizon"],
+                "target_tokens": meta["target_tokens"],
             }
             meta["eta_sec"] = None
             if mode == "continuous":
@@ -1636,6 +1694,9 @@ class Manager:
         return {
             "id": model_id, "status": "training", "pid": proc.pid,
             "target_steps": target_steps, "mode": mode, "steps": steps,
+            "auto_horizon": meta.get("auto_horizon", False),
+            "target_tokens": meta.get("target_tokens"),
+            "horizon": meta.get("horizon"),
         }
 
     def quick_warmup(self, model_id: str) -> dict:
@@ -2367,6 +2428,11 @@ class Handler(BaseHTTPRequestHandler):
                 catalog = ds.scope_catalog()
                 catalog["scout"] = ds.scout_status()
                 self.send_json(catalog)
+            elif path == "/api/horizon":
+                q = urllib.parse.parse_qs(u.query)
+                raw = (q.get("params") or q.get("virtual_params") or [None])[0]
+                params = sizing.parse_params(raw, 1_000_000) if raw else 1_000_000
+                self.send_json(sizing.frontier_horizon(params))
             elif path == "/api/scout":
                 self.send_json({"scout": ds.scout_status(),
                                 "curiosity": ds.curiosity_status()})
@@ -2380,7 +2446,11 @@ class Handler(BaseHTTPRequestHandler):
                 q = urllib.parse.parse_qs(u.query)
                 target = q.get("target", q.get("params", q.get("target_params", ["500000000"])))[0]
                 budget = (q.get("disk_budget") or q.get("budget") or [None])[0]
-                self.send_json(sizing.estimate_shape(target, disk_budget=budget))
+                est = sizing.estimate_shape(target, disk_budget=budget)
+                fh = sizing.frontier_horizon(est.get("virtual_params") or 0)
+                est["frontier_horizon"] = fh
+                est["target_tokens"] = fh["tokens"]
+                self.send_json(est)
             elif path == "/api/starter":
                 self._send(200, starter_text().encode("utf-8"), "text/plain; charset=utf-8")
             elif path == "/api/models":

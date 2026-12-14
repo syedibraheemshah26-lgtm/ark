@@ -29,6 +29,28 @@
 /* Utilities                                                           */
 /* ------------------------------------------------------------------ */
 
+/* Eight positional sub-chunk bins preserve beginning/middle/end ordering
+   without materializing a 2D token backprop matrix. */
+int ark_seq_bin(int index, int count)
+{
+    if (count < 1) return 0;
+    if (index < 0) index = 0;
+    if (index >= count) index = count - 1;
+    int b = (int)(((long long)index * ARK_WAVE_BINS) / (long long)count);
+    if (b < 0) b = 0;
+    if (b >= ARK_WAVE_BINS) b = ARK_WAVE_BINS - 1;
+    return b;
+}
+
+void ark_seq_bin_accumulate(float *bins, const float *x, int d, int bin)
+{
+    if (!bins || !x || d < 1) return;
+    if (bin < 0) bin = 0;
+    if (bin >= ARK_WAVE_BINS) bin = ARK_WAVE_BINS - 1;
+    float *dst = bins + (size_t)bin * (size_t)d;
+    for (int c = 0; c < d; ++c) dst[c] += x[c];
+}
+
 double ark_now_sec(void)
 {
 #if defined(CLOCK_MONOTONIC)

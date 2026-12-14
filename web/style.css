@@ -1008,3 +1008,42 @@ a { color: inherit; }
 .curiosity-row b { font-size: 12px; color: var(--ink, #e9f5ff); }
 .curiosity-row span { font-size: 11px; color: var(--muted, #8ea0b5); }
 .curiosity-row em { font-size: 10px; font-style: normal; color: #38e8ff; }
+
+/* Adaptive Frontier Horizon */
+.horizon-box {
+  margin: 12px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line, rgba(255,255,255,.09));
+  border-radius: 14px;
+  background: rgba(255,255,255,.025);
+}
+.horizon-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  color: var(--muted, #9aa7bd);
+  font-size: .82rem;
+}
+.horizon-line b { color: var(--text, #eef4ff); font-size: .86rem; }
+.horizon-manual { margin-top: 10px; }
+.horizon-manual input[type="range"] { width: 100%; accent-color: var(--accent, #7ee787); }
+.horizon-input {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  color: var(--muted, #9aa7bd);
+  font-size: .82rem;
+}
+.horizon-input input {
+  width: 120px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--line, rgba(255,255,255,.12));
+  background: rgba(0,0,0,.22);
+  color: var(--text, #eef4ff);
+  text-align: right;
+}

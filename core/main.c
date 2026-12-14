@@ -481,13 +481,15 @@ int ark_cmd_train(int argc, char **argv)
            ",\"tile_mezo\":0,\"trainer\":\"rls_local\",\"rls\":1"
            ",\"local_analytic\":1,\"mezo_k\":%d,\"tile_refresh\":%d,\"hot_keep\":%.2f"
            ",\"cache_mb\":%d,\"tile_mb\":%.1f,\"gpu\":%d,\"gpu_backend\":\"%s\""
-           ",\"wave_enabled\":%d,\"wave_hz\":%.2f}\n",
+           ",\"wave_enabled\":%d,\"wave_hz\":%.2f,\"wave_bins\":%d,"
+           "\"wave_seq_order\":1}\n",
            model_path, steps, base_steps, B, T, loops, (double)lr, ark_rss_mb(),
            tiles.n, physical_params(&m), threads, hops, ARK_MEZO_K,
            ARK_TILE_REFRESH, 1.0 / (double)ARK_HOT_KEEP_DIV,
            cache_mb, (double)m.tile_bytes / (1024.0 * 1024.0),
            ark_gpu_active(), ark_gpu_backend(),
-           ark_wave_stats().enabled, (double)ark_wave_stats().hz);
+           ark_wave_stats().enabled, (double)ark_wave_stats().hz,
+           ARK_WAVE_BINS);
     fflush(stdout);
 
     for (uint64_t step = 1; step <= steps; ++step) {
@@ -589,7 +591,11 @@ int ark_cmd_train(int argc, char **argv)
                ",\"trainer\":\"rls_local\",\"cache_mb\":%d,\"cache_used_mb\":%.1f,\"cache_hits\":%llu"
                ",\"cache_misses\":%llu,\"gpu\":%d,\"wave_jolts\":%llu,\"wave_tiles\":%llu"
                ",\"ef_flips\":%llu,\"wave_hz\":%.2f,\"wave_enabled\":%d"
-               ",\"wave_head\":%llu,\"wave_head_delta\":%.6f}\n",
+               ",\"wave_head\":%llu,\"wave_head_delta\":%.6f"
+               ",\"wave_forward_pulses\":%llu,\"wave_backward_pulses\":%llu"
+               ",\"wave_bins\":%d,\"wave_importance\":%.6f,\"wave_bin_spread\":%.8f"
+               ",\"ff_subchunks\":%llu,\"ff_skipped\":%llu"
+               ",\"ff_tokens\":%llu}\n",
                gstep, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
                (double)kl, (double)ret, loops, T, ark_rss_mb(), tok_s, steps_s,
                disk_mbs, (double)m.hdr.budget_lambda, tokens_seen,
@@ -601,7 +607,13 @@ int ark_cmd_train(int argc, char **argv)
                (unsigned long long)ws.jolts, (unsigned long long)ws.tiles_updated,
                (unsigned long long)ark_ef_flips(), (double)ws.hz,
                ws.enabled, (unsigned long long)ws.head_updates,
-               (double)ws.head_delta);
+               (double)ws.head_delta,
+               (unsigned long long)ws.forward_pulses,
+               (unsigned long long)ws.backward_pulses,
+               ws.bins, (double)ws.importance, (double)ws.bin_spread,
+               (unsigned long long)ws.subchunks,
+               (unsigned long long)ws.skipped,
+               (unsigned long long)ws.fastforward_tokens);
         fflush(stdout);
 
         if (target_loss > 0.0f && loss <= target_loss) {
@@ -616,13 +628,19 @@ int ark_cmd_train(int argc, char **argv)
     printf("{\"event\":\"%s\",\"steps\":%" PRIu64 ",\"tokens\":%" PRIu64
            ",\"loss\":%.5f,\"kl\":%.6f,\"retention\":%.4f,\"loops\":%d"
            ",\"ctx\":%d,\"elapsed\":%.2f,\"ram_mb\":%.1f,\"target_hit\":%d"
-           ",\"wave_jolts\":%llu,\"wave_tiles\":%llu,\"ef_flips\":%llu,\"wave_hz\":%.2f}\n",
+           ",\"wave_jolts\":%llu,\"wave_tiles\":%llu,\"ef_flips\":%llu,\"wave_hz\":%.2f"
+           ",\"wave_forward_pulses\":%llu,\"wave_backward_pulses\":%llu"
+           ",\"wave_bins\":%d,\"ff_skipped\":%llu}\n",
            final_event, m.hdr.train_steps, m.hdr.train_tokens,
            (double)last_loss, (double)last_kl, (double)last_ret, loops, T,
            ark_now_sec() - t0, ark_rss_mb(), target_hit,
            (unsigned long long)ark_wave_stats().jolts,
            (unsigned long long)ark_wave_stats().tiles_updated,
-           (unsigned long long)ark_ef_flips(), (double)ark_wave_stats().hz);
+           (unsigned long long)ark_ef_flips(), (double)ark_wave_stats().hz,
+           (unsigned long long)ark_wave_stats().forward_pulses,
+           (unsigned long long)ark_wave_stats().backward_pulses,
+           ark_wave_stats().bins,
+           (unsigned long long)ark_wave_stats().skipped);
     fflush(stdout);
 
     free(batch);

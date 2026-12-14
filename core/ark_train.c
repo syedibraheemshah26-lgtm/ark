@@ -759,8 +759,9 @@ static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
         ark_capture_clear(m);
         return -1;
     }
-    if (cols >= (size_t)f->d)
-        ark_wave_record(m, ref, m->cap_x, f->d);
+    /* The global 8-bin sequence summary is populated by the RLS forward
+       pass; this local capture is only a tile activation fallback. */
+    (void)ref;
 
     ark_tensor_entry_t *emb = ark_tensor_find(m, "tok_emb");
     float *e_next = (float *)calloc((size_t)f->d, sizeof(float));
@@ -861,23 +862,28 @@ static int local_router_update(ark_model_t *m, ark_fwd_t *f,
 /* Task C: global Wave-Jolt across the 1D resonant tile chain          */
 /* ------------------------------------------------------------------ */
 
-#define ARK_WAVE_RING 256
+#define ARK_WAVE_RING 8
 #define ARK_WAVE_MAX_TILES 64
+#define ARK_WAVE_MAX_ELEMS (4u * 1024u * 1024u)
 
 typedef struct {
     int     tensor;
     size_t  row0;
-    float  *a;      /* pooled 1 x d_model summary */
+    float  *a;      /* [ARK_WAVE_BINS * d_model] positional summaries */
 } ark_wave_entry_t;
 
 static ark_wave_entry_t g_wave_ring[ARK_WAVE_RING];
 static int g_wave_n = 0;
 static int g_wave_pos = 0;
 static int g_wave_d = 0;
-static float *g_wave_summary = NULL;
-static float *g_wave_delta = NULL;
-static float *g_wave_next = NULL;
-static float *g_wave_resid = NULL;  /* readout residual from last pulse */
+static float *g_wave_bins = NULL;     /* global 8-bin sequence summary */
+static float *g_wave_summary = NULL;  /* averaged fallback, 8*d */
+static float *g_wave_delta = NULL;    /* readout residual, d */
+static float *g_wave_next = NULL;     /* scratch, 8*d */
+static float *g_wave_free = NULL;     /* h_free, 8*d */
+static float *g_wave_nudge = NULL;    /* h_nudged, 8*d */
+static float *g_wave_adj = NULL;      /* backward adjoint, 8*d */
+static float *g_wave_resid = NULL;    /* readout residual from last pulse */
 static float *g_wave_feat = NULL;
 static int g_wave_vocab = 0;
 static ark_wave_stats_t g_wave;
@@ -889,12 +895,17 @@ static void wave_free_arrays(void)
     memset(g_wave_ring, 0, sizeof(g_wave_ring));
     g_wave_n = 0;
     g_wave_pos = 0;
+    free(g_wave_bins);
     free(g_wave_summary);
     free(g_wave_delta);
     free(g_wave_next);
+    free(g_wave_free);
+    free(g_wave_nudge);
+    free(g_wave_adj);
     free(g_wave_resid);
     free(g_wave_feat);
-    g_wave_summary = g_wave_delta = g_wave_next = NULL;
+    g_wave_bins = g_wave_summary = g_wave_delta = g_wave_next = NULL;
+    g_wave_free = g_wave_nudge = g_wave_adj = NULL;
     g_wave_resid = g_wave_feat = NULL;
     g_wave_vocab = 0;
     g_wave_d = 0;
@@ -918,6 +929,7 @@ void ark_wave_reset(void)
     g_wave.enabled = 1;
     g_wave.hz = 4.0f;
     g_wave.interval = 0.25;
+    g_wave.bins = ARK_WAVE_BINS;
 }
 
 ark_wave_stats_t ark_wave_stats(void) { return g_wave; }
@@ -925,24 +937,85 @@ ark_wave_stats_t ark_wave_stats(void) { return g_wave; }
 static int wave_alloc_d(int d)
 {
     if (d < 1 || d > 8192) return -1;
-    if (g_wave_d == d && g_wave_summary && g_wave_delta && g_wave_next)
+    size_t bd = (size_t)ARK_WAVE_BINS * (size_t)d;
+    if (g_wave_d == d && g_wave_bins && g_wave_summary && g_wave_delta &&
+        g_wave_next && g_wave_free && g_wave_nudge && g_wave_adj)
         return 0;
     wave_free_arrays();
-    g_wave_summary = (float *)calloc((size_t)d, sizeof(float));
+    g_wave_bins = (float *)calloc(bd, sizeof(float));
+    g_wave_summary = (float *)calloc(bd, sizeof(float));
     g_wave_delta = (float *)calloc((size_t)d, sizeof(float));
-    g_wave_next = (float *)calloc((size_t)d, sizeof(float));
-    if (!g_wave_summary || !g_wave_delta || !g_wave_next) {
+    g_wave_next = (float *)calloc(bd, sizeof(float));
+    g_wave_free = (float *)calloc(bd, sizeof(float));
+    g_wave_nudge = (float *)calloc(bd, sizeof(float));
+    g_wave_adj = (float *)calloc(bd, sizeof(float));
+    if (!g_wave_bins || !g_wave_summary || !g_wave_delta || !g_wave_next ||
+        !g_wave_free || !g_wave_nudge || !g_wave_adj) {
         wave_free_arrays();
         return -1;
     }
     g_wave_d = d;
+    g_wave.bins = ARK_WAVE_BINS;
     return 0;
 }
 
 void ark_wave_set_summary(const float *x, int d)
 {
     if (!x || d < 1 || wave_alloc_d(d) < 0) return;
-    memcpy(g_wave_summary, x, (size_t)d * sizeof(float));
+    for (int b = 0; b < ARK_WAVE_BINS; ++b) {
+        memcpy(g_wave_bins + (size_t)b * (size_t)d, x,
+               (size_t)d * sizeof(float));
+        memcpy(g_wave_summary + (size_t)b * (size_t)d, x,
+               (size_t)d * sizeof(float));
+    }
+}
+
+void ark_wave_set_sequence(const float *feat, int n, int d, int T)
+{
+    if (!feat || n < 1 || d < 1 || wave_alloc_d(d) < 0) return;
+    (void)T;
+    memset(g_wave_bins, 0, (size_t)ARK_WAVE_BINS * (size_t)d * sizeof(float));
+    int counts[ARK_WAVE_BINS];
+    memset(counts, 0, sizeof(counts));
+    for (int i = 0; i < n; ++i) {
+        int b = ark_seq_bin(i, n);
+        ark_seq_bin_accumulate(g_wave_bins, feat + (size_t)i * (size_t)d, d, b);
+        counts[b]++;
+    }
+    double energy = 0.0;
+    float norms[ARK_WAVE_BINS];
+    memset(norms, 0, sizeof(norms));
+    for (int b = 0; b < ARK_WAVE_BINS; ++b) {
+        float *dst = g_wave_bins + (size_t)b * (size_t)d;
+        if (counts[b] > 0) {
+            float inv = 1.0f / (float)counts[b];
+            for (int c = 0; c < d; ++c) dst[c] *= inv;
+        }
+        double bn = 0.0;
+        for (int c = 0; c < d; ++c) {
+            energy += (double)dst[c] * (double)dst[c];
+            bn += (double)dst[c] * (double)dst[c];
+        }
+        norms[b] = (float)sqrt(bn);
+    }
+    g_wave.importance = (float)sqrt(energy / (double)(ARK_WAVE_BINS * d));
+    double mean = 0.0;
+    for (int b = 0; b < ARK_WAVE_BINS; ++b) mean += norms[b];
+    mean /= (double)ARK_WAVE_BINS;
+    double var = 0.0;
+    for (int b = 0; b < ARK_WAVE_BINS; ++b) {
+        double dv = (double)norms[b] - mean;
+        var += dv * dv;
+    }
+    g_wave.bin_spread = (float)sqrt(var / (double)ARK_WAVE_BINS);
+    /* The averaged fallback keeps old callers working while per-bin data
+       preserves beginning/middle/end order. */
+    memset(g_wave_summary, 0, (size_t)ARK_WAVE_BINS * (size_t)d * sizeof(float));
+    for (int b = 0; b < ARK_WAVE_BINS; ++b) {
+        const float *src = g_wave_bins + (size_t)b * (size_t)d;
+        float *dst = g_wave_summary + (size_t)b * (size_t)d;
+        memcpy(dst, src, (size_t)d * sizeof(float));
+    }
 }
 
 void ark_wave_set_delta(const float *delta, int d)
@@ -957,17 +1030,15 @@ void ark_wave_set_delta(const float *delta, int d)
     g_wave.delta_norm = mx;
 }
 
-void ark_wave_record(ark_model_t *m, const ark_tile_ref_t *r,
-                     const float *x, int d)
+static ark_wave_entry_t *wave_entry(ark_model_t *m, const ark_tile_ref_t *r,
+                                    int d)
 {
-    if (!m || !r || !x || d < 1 || wave_alloc_d(d) < 0) return;
-    g_wave_owner = m;
+    (void)m;
+    if (!r || wave_alloc_d(d) < 0) return NULL;
     for (int i = 0; i < g_wave_n; ++i) {
         if (g_wave_ring[i].tensor == r->tensor &&
-            g_wave_ring[i].row0 == r->row_start) {
-            memcpy(g_wave_ring[i].a, x, (size_t)d * sizeof(float));
-            return;
-        }
+            g_wave_ring[i].row0 == r->row_start)
+            return &g_wave_ring[i];
     }
     int slot = g_wave_n;
     if (g_wave_n < ARK_WAVE_RING) {
@@ -976,13 +1047,31 @@ void ark_wave_record(ark_model_t *m, const ark_tile_ref_t *r,
         slot = g_wave_pos;
         g_wave_pos = (g_wave_pos + 1) % ARK_WAVE_RING;
     }
-    float *a = (float *)malloc((size_t)d * sizeof(float));
-    if (!a) return;
-    memcpy(a, x, (size_t)d * sizeof(float));
+    float *a = (float *)calloc((size_t)ARK_WAVE_BINS * (size_t)d,
+                               sizeof(float));
+    if (!a) return NULL;
     free(g_wave_ring[slot].a);
     g_wave_ring[slot].tensor = r->tensor;
     g_wave_ring[slot].row0 = r->row_start;
     g_wave_ring[slot].a = a;
+    return &g_wave_ring[slot];
+}
+
+void ark_wave_record_bin(ark_model_t *m, const ark_tile_ref_t *r,
+                         const float *x, int d, int bin)
+{
+    if (!x || d < 1 || bin < 0 || bin >= ARK_WAVE_BINS) return;
+    ark_wave_entry_t *e = wave_entry(m, r, d);
+    if (!e || !e->a) return;
+    memcpy(e->a + (size_t)bin * (size_t)d, x, (size_t)d * sizeof(float));
+    g_wave_owner = m;
+}
+
+void ark_wave_record(ark_model_t *m, const ark_tile_ref_t *r,
+                     const float *x, int d)
+{
+    for (int b = 0; b < ARK_WAVE_BINS; ++b)
+        ark_wave_record_bin(m, r, x, d, b);
 }
 
 static const float *wave_summary_for(int tensor, size_t row0)
@@ -990,7 +1079,7 @@ static const float *wave_summary_for(int tensor, size_t row0)
     for (int i = 0; i < g_wave_n; ++i)
         if (g_wave_ring[i].tensor == tensor && g_wave_ring[i].row0 == row0)
             return g_wave_ring[i].a;
-    return g_wave_summary;
+    return g_wave_bins;
 }
 
 static int wave_tensor_updateable(const char *name)
@@ -1004,6 +1093,57 @@ static int wave_tensor_updateable(const char *name)
     return strchr(name, 'W') != NULL || strstr(name, "router") != NULL;
 }
 
+/* One tile update with an 8-bin positional gradient.  The state is either
+   the forward contrast (h_nudged - h_free) or the backward adjoint. */
+static int wave_update_tile(ark_model_t *m, ark_tile_ref_t *ref,
+                            const float *sum, const float *state,
+                            int d, float lr, uint64_t *flips_out)
+{
+    if (!m || !ref || !sum || !state || d < 1) return 0;
+    ark_tensor_entry_t *t = &m->tensors[ref->tensor];
+    if (!wave_tensor_updateable(t->name)) return 0;
+    size_t rows = ark_tensor_rows(t);
+    size_t cols = ark_tensor_cols(t);
+    if (rows == 0 || cols == 0) return 0;
+    size_t n = rows * cols;
+    if (n > ARK_WAVE_MAX_ELEMS) return 0;
+    float *grad = (float *)malloc(n * sizeof(float));
+    int8_t *wi = NULL;
+    const float *wf = NULL;
+    if (t->quant == ARK_Q_FP32) {
+        wf = ark_tensor_f32(m, t);
+    } else {
+        wi = (int8_t *)malloc(n);
+        if (wi) ark_unpack_tile(m, t, ref->row_start, rows, wi);
+    }
+    if (!grad || (t->quant == ARK_Q_FP32 && !wf) ||
+        (t->quant != ARK_Q_FP32 && !wi)) {
+        free(grad); free(wi);
+        return 0;
+    }
+    (void)wf;
+    for (size_t r = 0; r < rows; ++r) {
+        int bin = (int)((r * (size_t)ARK_WAVE_BINS) / (rows ? rows : 1));
+        if (bin >= ARK_WAVE_BINS) bin = ARK_WAVE_BINS - 1;
+        const float *sb = sum + (size_t)bin * (size_t)d;
+        const float *st = state + (size_t)bin * (size_t)d;
+        float dr = st[r % (size_t)d];
+        for (size_t c = 0; c < cols; ++c) {
+            size_t k = r * cols + c;
+            grad[k] = dr * sb[c % (size_t)d];
+        }
+    }
+    float wlr = lr * 5.0f;
+    if (wlr < 0.01f) wlr = 0.01f;
+    if (wlr > 0.25f) wlr = 0.25f;
+    uint64_t got = 0;
+    int ok = ark_ef_apply(m, ref, grad, wlr, &got) == 0;
+    free(grad);
+    free(wi);
+    if (flips_out) *flips_out = got;
+    return ok ? 1 : 0;
+}
+
 int ark_wave_jolt(ark_model_t *m, ark_tile_list_t *tiles,
                   uint64_t step, float lr)
 {
@@ -1012,78 +1152,93 @@ int ark_wave_jolt(ark_model_t *m, ark_tile_list_t *tiles,
         return 0;
     if (g_wave_owner && g_wave_owner != m) wave_free_arrays();
     g_wave_owner = m;
-
-    if (g_wave.delta_norm < 1e-9f && g_wave_summary) {
-        memcpy(g_wave_delta, g_wave_summary,
-               (size_t)g_wave_d * sizeof(float));
+    if (!g_wave_bins || !g_wave_free || !g_wave_nudge || !g_wave_adj)
+        return 0;
+    int d = g_wave_d;
+    if (g_wave.delta_norm < 1e-9f) {
+        /* A fresh model may not have a readout residual yet.  Use the
+           sequence summary as a gentle target nudge. */
+        memcpy(g_wave_delta, g_wave_bins, (size_t)d * sizeof(float));
         g_wave.delta_norm = 1.0f;
     }
-    if (g_wave.delta_norm < 1e-9f) return 0;
 
-    float *delta = g_wave_delta;
-    int d = g_wave_d;
-    int updated = 0;
-    uint64_t flips = 0;
-    for (size_t ii = tiles->n; ii > 0 && updated < ARK_WAVE_MAX_TILES; --ii) {
-        ark_tile_ref_t *ref = &tiles->v[ii - 1];
+    ark_tile_ref_t chain[ARK_WAVE_MAX_TILES];
+    int cn = 0;
+    for (size_t i = 0; i < tiles->n && cn < ARK_WAVE_MAX_TILES; ++i) {
+        ark_tile_ref_t *ref = &tiles->v[i];
         ark_tensor_entry_t *t = &m->tensors[ref->tensor];
         if (!wave_tensor_updateable(t->name)) continue;
-        size_t rows = ark_tensor_rows(t);
-        size_t cols = ark_tensor_cols(t);
-        if (rows == 0 || cols == 0) continue;
-        size_t n = rows * cols;
-        if (n > 4u * 1024u * 1024u) continue; /* keep one tile scratch bounded */
-        const float *sum = wave_summary_for(ref->tensor, ref->row_start);
-        if (!sum) continue;
+        size_t n = ark_tensor_rows(t) * ark_tensor_cols(t);
+        if (n == 0 || n > ARK_WAVE_MAX_ELEMS) continue;
+        chain[cn++] = *ref;
+    }
+    if (cn == 0) return 0;
 
-        float *grad = (float *)malloc(n * sizeof(float));
-        int8_t *wi = NULL;
-        const float *wf = NULL;
-        if (t->quant == ARK_Q_FP32) {
-            wf = ark_tensor_f32(m, t);
-            if (!wf) wf = NULL;
-        } else {
-            wi = (int8_t *)malloc(n);
-            if (wi) ark_unpack_tile(m, t, ref->row_start, rows, wi);
+    for (int b = 0; b < ARK_WAVE_BINS; ++b) {
+        for (int c = 0; c < d; ++c) {
+            size_t k = (size_t)b * (size_t)d + (size_t)c;
+            float s = g_wave_bins[k];
+            g_wave_free[k] = s;
+            g_wave_nudge[k] = s + 0.5f * g_wave_delta[c];
         }
-        if (!grad || (t->quant != ARK_Q_FP32 && !wi) ||
-            (t->quant == ARK_Q_FP32 && !wf)) {
-            free(grad); free(wi);
-            continue;
-        }
+    }
 
-        memset(g_wave_next, 0, (size_t)d * sizeof(float));
-        for (size_t r = 0; r < rows; ++r) {
-            float dr = delta[r % (size_t)d];
-            for (size_t c = 0; c < cols; ++c) {
-                size_t k = r * cols + c;
-                float a = sum[c % (size_t)d];
-                grad[k] = dr * a;
-                float w = (t->quant == ARK_Q_FP32)
-                              ? wf[k] : (float)wi[k];
-                /* φ'(h) is represented by the positive pooled feature. */
-                g_wave_next[c % (size_t)d] += w * dr * a;
+    int updated = 0;
+    uint64_t flips = 0;
+    /* Forward Nudged Wave: Tile_1 -> Tile_last. */
+    for (int i = 0; i < cn; ++i) {
+        const float *sum = wave_summary_for(chain[i].tensor, chain[i].row_start);
+        if (!sum) sum = g_wave_bins;
+        for (size_t k = 0; k < (size_t)ARK_WAVE_BINS * (size_t)d; ++k)
+            g_wave_next[k] = g_wave_nudge[k] - g_wave_free[k];
+        uint64_t f = 0;
+        updated += wave_update_tile(m, &chain[i], sum, g_wave_next, d, lr, &f);
+        flips += f;
+        g_wave.forward_pulses++;
+        for (int b = 0; b < ARK_WAVE_BINS; ++b) {
+            const float *sb = sum + (size_t)b * (size_t)d;
+            for (int c = 0; c < d; ++c) {
+                size_t k = (size_t)b * (size_t)d + (size_t)c;
+                g_wave_free[k] = 0.80f * g_wave_free[k] + 0.20f * sb[c];
+                g_wave_nudge[k] = 0.65f * g_wave_nudge[k] +
+                                  0.25f * sb[c] +
+                                  0.10f * g_wave_delta[c];
             }
         }
-        float wlr = lr * 5.0f;
-        if (wlr < 0.01f) wlr = 0.01f;
-        if (wlr > 0.25f) wlr = 0.25f;
-        uint64_t got = 0;
-        if (ark_ef_apply(m, ref, grad, wlr, &got) == 0) {
-            updated++;
-            flips += got;
-            g_wave.last_tile = (int)(ref - tiles->v);
-        }
-        memcpy(delta, g_wave_next, (size_t)d * sizeof(float));
-        free(grad);
-        free(wi);
     }
+
+    /* Backward Adjoint Wave: Tile_last -> Tile_1. */
+    for (int b = 0; b < ARK_WAVE_BINS; ++b)
+        for (int c = 0; c < d; ++c)
+            g_wave_adj[(size_t)b * (size_t)d + (size_t)c] =
+                g_wave_delta[c] * (0.85f + 0.15f * (float)b);
+    for (int i = cn - 1; i >= 0; --i) {
+        const float *sum = wave_summary_for(chain[i].tensor, chain[i].row_start);
+        if (!sum) sum = g_wave_bins;
+        for (size_t k = 0; k < (size_t)ARK_WAVE_BINS * (size_t)d; ++k)
+            g_wave_next[k] = g_wave_adj[k] +
+                             0.5f * (g_wave_nudge[k] - g_wave_free[k]);
+        uint64_t f = 0;
+        updated += wave_update_tile(m, &chain[i], sum, g_wave_next, d, lr, &f);
+        flips += f;
+        g_wave.backward_pulses++;
+        for (int b = 0; b < ARK_WAVE_BINS; ++b) {
+            const float *sb = sum + (size_t)b * (size_t)d;
+            for (int c = 0; c < d; ++c) {
+                size_t k = (size_t)b * (size_t)d + (size_t)c;
+                float contrast = g_wave_nudge[k] - g_wave_free[k];
+                g_wave_adj[k] = 0.65f * g_wave_adj[k] +
+                                0.25f * sb[c] + 0.10f * contrast;
+            }
+        }
+    }
+
     g_wave.jolts++;
     g_wave.tiles_updated += (uint64_t)updated;
     g_wave.flips += flips;
     g_wave.delta_norm = 0.0f;
-    for (int i = 0; i < d; ++i) {
-        float a = fabsf(delta[i]);
+    for (int c = 0; c < d; ++c) {
+        float a = fabsf(g_wave_adj[c]);
         if (a > g_wave.delta_norm) g_wave.delta_norm = a;
     }
     return updated;
@@ -1485,7 +1640,7 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
             collected++;
         }
     }
-    ark_wave_set_summary(f->x, f->d);
+    ark_wave_set_sequence(feat_store, collected, f->d, T);
     free(feat);
     if (collected == 0) {
         free(feat_store); free(tgt_store);
@@ -1550,6 +1705,24 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
 /* Closed-form RLS + forward-local analytic updates                    */
 /* ------------------------------------------------------------------ */
 
+/* Ark-guided fast-forward: the router retention ratio is a cheap surprise
+   score.  Boilerplate sub-chunks are counted as skipped and pass through the
+   recurrent state without a local tile write. */
+static int wave_ff_skip(ark_model_t *m, float retention, int T)
+{
+    int nsub = T < ARK_WAVE_BINS ? T : ARK_WAVE_BINS;
+    if (nsub < 1) nsub = 1;
+    g_wave.subchunks += (uint64_t)nsub;
+    float target = m && m->hdr.retention_target > 0.0f
+                       ? m->hdr.retention_target : 0.10f;
+    if (retention > 0.0f && retention < target * 0.75f) {
+        g_wave.skipped += (uint64_t)nsub;
+        g_wave.fastforward_tokens += (uint64_t)(T > 1 ? T - 1 : 1);
+        return 1;
+    }
+    return 0;
+}
+
 float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
                          const int32_t *tokens, int B, int T, int K,
                          float lr, uint64_t seed, uint64_t step,
@@ -1569,8 +1742,10 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
         float ce = rls_train_head(m, f, tokens, B, T, K, step, kl_out, ret_out);
         if (ce >= 0.0f) {
             float block_loss = 0.0f;
-            int block = local_analytic_update(m, f, tiles, tokens, B, T,
-                                              lr * 0.02f, step, &block_loss);
+            float ret = ret_out ? *ret_out : 0.0f;
+            int ff_skip = wave_ff_skip(m, ret, T);
+            int block = ff_skip ? -1 : local_analytic_update(
+                m, f, tiles, tokens, B, T, lr * 0.02f, step, &block_loss);
             (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
             (void)ark_wave_tick(m, tiles, step, lr);
             if (active_tile) *active_tile = block;
@@ -1588,8 +1763,9 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
         float kl = 0.0f, ret = 0.0f;
         float loss = ark_forward_loss(m, f, tokens, B, T, K, &kl, &ret);
         float block_loss = 0.0f;
-        int block = local_analytic_update(m, f, tiles, tokens, B, T,
-                                          lr * 0.02f, step, &block_loss);
+        int ff_skip = wave_ff_skip(m, ret, T);
+        int block = ff_skip ? -1 : local_analytic_update(
+            m, f, tiles, tokens, B, T, lr * 0.02f, step, &block_loss);
         (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
         (void)ark_wave_tick(m, tiles, step, lr);
         if (kl_out) *kl_out = kl;
@@ -1606,8 +1782,9 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
     float kl = 0.0f, ret = 0.0f;
     float loss = ark_forward_loss(m, f, tokens, B, T, K, &kl, &ret);
     float block_loss = 0.0f;
-    int block = local_analytic_update(m, f, tiles, tokens, B, T,
-                                      lr * 0.02f, step, &block_loss);
+    int ff_skip = wave_ff_skip(m, ret, T);
+    int block = ff_skip ? -1 : local_analytic_update(
+        m, f, tiles, tokens, B, T, lr * 0.02f, step, &block_loss);
     (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
     (void)ark_wave_tick(m, tiles, step, lr);
     if (kl_out) *kl_out = kl;

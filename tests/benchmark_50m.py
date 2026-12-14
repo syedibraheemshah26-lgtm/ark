@@ -96,6 +96,11 @@ def main() -> int:
         assert int(done.get("wave_jolts") or 0) > 0, done
         assert int(done.get("wave_tiles") or 0) >= 2, done
         assert int(done.get("ef_flips") or 0) > 0, done
+        assert int(done.get("wave_forward_pulses") or 0) > 0, done
+        assert int(done.get("wave_backward_pulses") or 0) > 0, done
+        assert int(done.get("wave_bins") or 0) == 8, done
+        assert float(done.get("wave_bin_spread") or 0) > 0.0, done
+        assert int(done.get("ff_subchunks") or 0) > 0, done
 
         hist = [float(v) for _, v in (done.get("loss_history") or [])]
         assert len(hist) >= 10, hist
@@ -122,7 +127,9 @@ def main() -> int:
               f"{done.get('peak_ram_mb')} MB peak RAM · "
               f"loss {hist[0]:.3f} -> {hist[-1]:.3f} · "
               f"{done.get('wave_jolts')} jolts / "
-              f"{done.get('ef_flips')} EF flips")
+              f"{done.get('ef_flips')} EF flips · "
+              f"f/b {done.get('wave_forward_pulses')}/{done.get('wave_backward_pulses')} · "
+              f"ff {done.get('ff_skipped')}/{done.get('ff_subchunks')}")
         return 0
     except Exception as exc:
         print(f"FAIL 50M benchmark: {exc}", file=sys.stderr)

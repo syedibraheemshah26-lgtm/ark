@@ -235,6 +235,19 @@
             <label>Context<input id="trainCtx" type="number" value="256" min="16" step="16"></label>
           </div>
 
+          <div class="horizon-box">
+            <label class="online-check"><input type="checkbox" id="autoHorizon" checked> Default Frontier Horizon (Auto-Scaled)</label>
+            <div class="horizon-line"><span>Auto-Horizon</span><b id="horizonLive">—</b></div>
+            <div class="horizon-manual" id="manualHorizonWrap" hidden>
+              <div class="horizon-line"><span>Manual token horizon</span><b id="manualHorizonOut">1.0B Tokens</b></div>
+              <input type="range" id="manualHorizonSlider" min="0" max="1000" step="1" value="333" disabled>
+              <label class="horizon-input">Exact budget
+                <input id="manualHorizonInput" type="text" value="1B" spellcheck="false" autocomplete="off" disabled>
+              </label>
+            </div>
+            <p class="tiny-note" id="horizonHint">Frontier-matched tokens scale from 500M at 1M params to 15T at 10B+ params.</p>
+          </div>
+
           <div class="hero-progress">
             <div class="progress-top"><span id="progressLabel">Ready to train</span><b id="progressPct">0%</b></div>
             <div class="progress"><div class="progress-fill" id="progressFill"></div></div>

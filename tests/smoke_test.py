@@ -130,6 +130,16 @@ def main() -> int:
         print(f"✓ target sizing 5M → d{shape['d_model']} · {shape['layers']}L · "
               f"{shape['loops']}× · {shape['virtual_label']} virtual")
 
+        hz = jreq(base + "/api/horizon?params=1M")
+        assert hz["tokens"] == 500_000_000, hz
+        hz100 = jreq(base + "/api/horizon?params=100M")
+        assert hz100["tokens"] == 50_000_000_000, hz100
+        hz1t = jreq(base + "/api/horizon?params=1T")
+        assert hz1t["tokens"] == 15_000_000_000_000, hz1t
+        assert hz1t["frontier_match"] is True, hz1t
+        print(f"✓ adaptive frontier horizon: 1M→{hz['short_label']} · "
+              f"100M→{hz100['short_label']} · 1T→{hz1t['short_label']} (frontier match)")
+
         cur = jreq(base + "/api/models/create", "POST", {
             "name": "Curriculum Test",
             "target_params": "1M",
@@ -264,10 +274,18 @@ def main() -> int:
         assert int(final.get("wave_jolts") or 0) > 0, final
         assert int(final.get("wave_tiles") or 0) >= 2, final
         assert int(final.get("ef_flips") or 0) > 0, final
+        assert int(final.get("wave_forward_pulses") or 0) > 0, final
+        assert int(final.get("wave_backward_pulses") or 0) > 0, final
+        assert int(final.get("wave_bins") or 0) == 8, final
+        assert float(final.get("wave_bin_spread") or 0) > 0.0, final
+        assert int(final.get("ff_subchunks") or 0) > 0, final
         print(f"✓ trained 20 steps · loss {float(loss):.4f} · "
               f"peak engine RAM {peak:.1f} MB · "
               f"{int(final.get('wave_jolts') or 0)} wave jolts / "
-              f"{int(final.get('ef_flips') or 0)} EF flips")
+              f"{int(final.get('ef_flips') or 0)} EF flips · "
+              f"f/b {int(final.get('wave_forward_pulses') or 0)}/"
+              f"{int(final.get('wave_backward_pulses') or 0)} pulses · "
+              f"8 bins spread {float(final.get('wave_bin_spread') or 0):.5f}")
 
         expanded = jreq(base + f"/api/models/{mid}/expand", "POST", {"target_params": "20M"})
         assert expanded["loops_max"] > meta["loops_max"], expanded
@@ -300,6 +318,25 @@ def main() -> int:
         zoo = jreq(base + "/api/models")
         assert any(m["id"] == mid for m in zoo["models"])
         print("✓ model appears in zoo")
+
+        auto = jreq(base + "/api/train/start", "POST", {
+            "id": mid, "mode": "continuous", "ctx": 64, "batch": 1,
+            "auto_horizon": True,
+        })
+        assert auto.get("auto_horizon") is True, auto
+        assert auto.get("target_tokens") == hz["tokens"] or auto.get("target_tokens", 0) > 0, auto
+        assert int(auto.get("steps") or 0) > 1000, auto
+        jreq(base + "/api/train/stop", "POST", {"id": mid})
+        wait_status(base, mid, {"stopped", "paused", "completed"}, timeout=60)
+        manual = jreq(base + "/api/train/start", "POST", {
+            "id": mid, "mode": "continuous", "ctx": 64, "batch": 1,
+            "auto_horizon": False, "target_tokens": "50T",
+        })
+        assert manual.get("auto_horizon") is False, manual
+        assert manual.get("target_tokens") == 50_000_000_000_000, manual
+        jreq(base + "/api/train/stop", "POST", {"id": mid})
+        wait_status(base, mid, {"stopped", "paused", "completed"}, timeout=60)
+        print("✓ train/start accepts auto horizon + manual 50T target_tokens")
 
         # Frontier scale: 1T virtual capacity at full fidelity fits the
         # 125-250 GB directive envelope, while the compact slider path still

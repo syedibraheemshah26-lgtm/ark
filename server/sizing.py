@@ -292,3 +292,89 @@ def loops_for_target(physical_params: int, target_params, capacity: int) -> int:
     phys = max(1, int(physical_params))
     loops = max(1, min(int(capacity), round(target / phys)))
     return loops
+
+
+# ---------------------------------------------------------------------------
+# Adaptive Frontier Overtraining Horizon
+# ---------------------------------------------------------------------------
+
+FRONTIER_MAX_TOKENS = 50_000_000_000_000   # 50T manual ceiling
+FRONTIER_MIN_TOKENS = 1_000_000            # 1M manual floor
+FRONTIER_SATURATION = 15_000_000_000_000   # 15T frontier match
+
+
+def fmt_tokens(n: int | float) -> str:
+    n = float(n or 0)
+    if n >= 1e12:
+        return f"{n / 1e12:.2f}T"
+    if n >= 1e9:
+        return f"{n / 1e9:.2f}B"
+    if n >= 1e6:
+        return f"{n / 1e6:.1f}M"
+    return f"{int(n)}"
+
+
+def _log_lerp(lo: int, hi: int, frac: float) -> int:
+    frac = max(0.0, min(1.0, frac))
+    return int(round(math.exp(math.log(lo) + (math.log(hi) - math.log(lo)) * frac)))
+
+
+def frontier_horizon(params: int | float) -> dict:
+    """Frontier-matching token budget for a virtual parameter count.
+
+    1M-100M  -> 500M .. 50B
+    100M-500M-> 50B .. 250B
+    500M-10B -> 250B .. 15T
+    10B-1T+  -> 15T (frontier 1T run match)
+    """
+    p = max(1, int(float(params or 0)))
+    if p <= 100_000_000:
+        frac = (math.log(max(p, 1_000_000)) - math.log(1_000_000)) / (
+            math.log(100_000_000) - math.log(1_000_000))
+        tokens = _log_lerp(500_000_000, 50_000_000_000, frac)
+        curve = "1M-100M frontier ramp"
+    elif p <= 500_000_000:
+        frac = (math.log(p) - math.log(100_000_000)) / (
+            math.log(500_000_000) - math.log(100_000_000))
+        tokens = _log_lerp(50_000_000_000, 250_000_000_000, frac)
+        curve = "100M-500M frontier ramp"
+    elif p <= 10_000_000_000:
+        frac = (math.log(p) - math.log(500_000_000)) / (
+            math.log(10_000_000_000) - math.log(500_000_000))
+        tokens = _log_lerp(250_000_000_000, FRONTIER_SATURATION, frac)
+        curve = "500M-10B overtraining ramp"
+    else:
+        tokens = FRONTIER_SATURATION
+        curve = "10B-1T+ frontier saturation"
+    tokens = int(max(FRONTIER_MIN_TOKENS, min(FRONTIER_MAX_TOKENS, tokens)))
+    return {
+        "tokens": tokens,
+        "label": f"{fmt_tokens(tokens)} Tokens",
+        "short_label": fmt_tokens(tokens),
+        "curve": curve,
+        "frontier_match": bool(tokens >= FRONTIER_SATURATION),
+        "params": p,
+        "params_label": fmt_params(p),
+        "max_tokens": FRONTIER_MAX_TOKENS,
+        "min_tokens": FRONTIER_MIN_TOKENS,
+    }
+
+
+def parse_token_budget(value, default: int | None = None) -> int | None:
+    if value is None or value == "":
+        return default
+    if isinstance(value, (int, float)):
+        n = int(value)
+    else:
+        s = str(value).strip().lower().replace(",", "").replace("_", "")
+        m = re.match(r"^([0-9]*\.?[0-9]+)\s*([kmbt]?)$", s)
+        if not m:
+            return default
+        n = int(float(m.group(1)) * {"": 1, "k": 1e3, "m": 1e6,
+                                     "b": 1e9, "t": 1e12}[m.group(2)])
+    return max(FRONTIER_MIN_TOKENS, min(FRONTIER_MAX_TOKENS, int(n)))
+
+
+def steps_for_tokens(tokens: int, batch: int, ctx: int) -> int:
+    per_step = max(1, int(batch or 1) * max(1, int(ctx or 1) - 1))
+    return max(1, int(math.ceil(float(tokens) / float(per_step))))
