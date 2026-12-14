@@ -76,7 +76,17 @@ arkforge --host 0.0.0.0       # expose to your phone on the LAN
 arkforge --home ~/ark-data    # where models live (default ~/.arkforge)
 arkforge --version
 arkforge --help
+arkforge --no-update        # skip the startup git fetch/rebuild
+arkforge --offline          # same as --no-update; useful on planes/phones
 ```
+
+On every launch, `arkforge` performs a short-timeout `git fetch origin main`. If
+`origin/main` has new commits, it prints **Updating ArkForge to latest version...**,
+fast-forwards the checkout, rebuilds `bin/arkforge-core` when core/build files
+changed, re-syncs the launcher, and starts the fresh dashboard. Offline starts
+skip silently. The dashboard sidebar also shows the current commit badge and a
+**Check / Pull Latest Update** button backed by `GET /api/version` and
+`POST /api/update`.
 
 The C core also exposes the elastic repack command directly:
 
@@ -215,6 +225,7 @@ The same RNG seed regenerates `z` for every tile, so the engine never stores a f
 ```text
 ark/
 ├── install.sh              # cross-platform / Termux installer + `arkforge` shortcut
+├── launcher.sh             # auto-update launcher template (git fetch + rebuild)
 ├── Makefile                # make, make run, make test
 ├── README.md
 ├── core/

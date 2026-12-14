@@ -106,6 +106,14 @@ def main() -> int:
         wait_health(base, proc)
         print("✓ server healthy")
 
+        ver = jreq(base + "/api/version?refresh=1")
+        assert ver.get("is_git") is True, ver
+        assert len(ver.get("short_commit", "")) >= 7, ver
+        assert ver.get("badge", "").startswith("v"), ver
+        assert "update_available" in ver and "behind" in ver, ver
+        print(f"✓ version badge: {ver['badge']} · "
+              f"update_available={ver['update_available']}")
+
         scopes = jreq(base + "/api/scopes")
         ids = {s["id"] for s in scopes["scopes"]}
         assert {"chain_of_thought", "python_scripting", "ui_ux_design",

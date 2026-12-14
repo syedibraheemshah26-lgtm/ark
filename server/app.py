@@ -50,6 +50,12 @@ STARTER = ROOT / "data" / "starter_corpus.txt"
 CPU_MAX = max(1, os.cpu_count() or 1)
 DEFAULT_THREADS = max(1, min(4, CPU_MAX // 2 or 1))
 PASSWORD = ""
+SERVER_ENTRY = Path(__file__).resolve()
+SERVER_ARGS = list(sys.argv[1:])
+GIT_REMOTE = "origin"
+GIT_BRANCH = "main"
+_UPDATE_LOCK = threading.Lock()
+_VERSION_CACHE = {"at": 0.0, "info": None}
 
 PRESETS = {
     "tiny": {
@@ -646,6 +652,152 @@ def readiness_for(steps) -> dict:
             "hint": "Ready for real prompts in its trained scopes.",
             "next_threshold": None, "progress": 1.0,
             "ready": True, "steps_to_next": 0}
+
+
+def _git(args: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    return subprocess.run(
+        ["git", "-C", str(ROOT), *args],
+        capture_output=True, text=True, timeout=timeout, env=env,
+    )
+
+
+def _git_text(args: list[str], timeout: float = 5.0) -> str:
+    try:
+        p = _git(args, timeout=timeout)
+        if p.returncode == 0:
+            return p.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def git_version_info(fetch: bool = True, force: bool = False) -> dict:
+    now = time.time()
+    cached = _VERSION_CACHE.get("info")
+    if (not force and cached is not None and
+            now - float(_VERSION_CACHE.get("at") or 0) < 5.0):
+        return dict(cached)
+    inside = _git_text(["rev-parse", "--is-inside-work-tree"])
+    if inside != "true":
+        info = {
+            "version": VERSION, "version_tag": f"v{VERSION}",
+            "commit": "unknown", "short_commit": "unknown",
+            "current_commit": "unknown", "latest_commit": "",
+            "badge": f"v{VERSION} • unknown",
+            "branch": GIT_BRANCH, "repo": str(ROOT), "is_git": False,
+            "remote": "", "remote_commit": "", "short_remote_commit": "",
+            "update_available": False, "up_to_date": False,
+            "ahead": 0, "behind": 0, "dirty": False,
+            "remote_checked": False, "can_update": False,
+            "error": "not a git checkout", "checked_at": now,
+        }
+        _VERSION_CACHE.update({"at": now, "info": dict(info)})
+        return info
+
+    commit = _git_text(["rev-parse", "HEAD"])
+    short = _git_text(["rev-parse", "--short=7", "HEAD"]) or "unknown"
+    branch = _git_text(["rev-parse", "--abbrev-ref", "HEAD"]) or GIT_BRANCH
+    remote = _git_text(["remote", "get-url", GIT_REMOTE])
+    dirty = bool(_git_text(["status", "--porcelain", "--untracked-files=no"]))
+    error = ""
+    remote_checked = False
+    if fetch:
+        try:
+            fp = _git(["fetch", "--quiet", GIT_REMOTE, f"+refs/heads/{GIT_BRANCH}:refs/remotes/{GIT_REMOTE}/{GIT_BRANCH}"], timeout=4.0)
+            remote_checked = fp.returncode == 0
+            if not remote_checked:
+                error = (fp.stderr or fp.stdout or "git fetch failed").strip()[-300:]
+        except subprocess.TimeoutExpired:
+            error = "git fetch timed out (offline?)"
+        except Exception as exc:
+            error = str(exc)[:300]
+    remote_ref = f"refs/remotes/{GIT_REMOTE}/{GIT_BRANCH}"
+    remote_commit = _git_text(["rev-parse", remote_ref])
+    short_remote = _git_text(["rev-parse", "--short=7", remote_ref]) or ""
+    behind = ahead = 0
+    if remote_commit:
+        try:
+            behind = int(_git_text(["rev-list", "--count", f"HEAD..{GIT_REMOTE}/{GIT_BRANCH}"]) or 0)
+            ahead = int(_git_text(["rev-list", "--count", f"{GIT_REMOTE}/{GIT_BRANCH}..HEAD"]) or 0)
+        except Exception:
+            pass
+    update_available = behind > 0
+    info = {
+        "version": VERSION,
+        "version_tag": f"v{VERSION}",
+        "commit": commit or "unknown",
+        "short_commit": short,
+        "current_commit": commit or "unknown",
+        "latest_commit": remote_commit,
+        "badge": f"v{VERSION} • {short}",
+        "branch": branch,
+        "repo": str(ROOT),
+        "is_git": True,
+        "remote": remote,
+        "remote_commit": remote_commit,
+        "short_remote_commit": short_remote,
+        "update_available": update_available,
+        "up_to_date": bool(remote_commit and not update_available and not ahead),
+        "ahead": ahead,
+        "behind": behind,
+        "dirty": dirty,
+        "remote_checked": remote_checked,
+        "can_update": bool(update_available and not dirty),
+        "error": error,
+        "checked_at": time.time(),
+    }
+    _VERSION_CACHE.update({"at": now, "info": dict(info)})
+    return info
+
+
+def schedule_restart(delay: float = 1.0) -> None:
+    def restart() -> None:
+        time.sleep(delay)
+        try:
+            os.execv(sys.executable, [sys.executable, str(SERVER_ENTRY), *SERVER_ARGS])
+        except Exception:
+            log(traceback.format_exc())
+
+    threading.Thread(target=restart, daemon=True).start()
+
+
+def update_from_git(payload: dict | None = None) -> dict:
+    payload = payload or {}
+    with _UPDATE_LOCK:
+        before = git_version_info(fetch=True, force=True)
+        if not before.get("is_git"):
+            raise ValueError("ArkForge is not running from a git checkout")
+        if not before.get("update_available"):
+            return {"ok": True, "updated": False, "restarting": False,
+                    "rebuilt": False, "version": before,
+                    "commit": before["commit"], "short_commit": before["short_commit"],
+                    "badge": before["badge"],
+                    "message": "ArkForge is already up to date"}
+        pull = _git(["pull", "--ff-only", "--quiet", GIT_REMOTE, GIT_BRANCH], timeout=90.0)
+        if pull.returncode != 0:
+            detail = (pull.stderr or pull.stdout or "git pull failed").strip()[-500:]
+            raise RuntimeError(f"update failed: {detail}")
+        rebuild = subprocess.run(
+            ["make", "-C", str(ROOT)], capture_output=True, text=True, timeout=900,
+        )
+        rebuilt = rebuild.returncode == 0
+        if not rebuilt:
+            detail = (rebuild.stderr or rebuild.stdout or "make failed").strip()[-500:]
+            raise RuntimeError(f"core rebuild failed: {detail}")
+        after = git_version_info(fetch=False, force=True)
+        restart = bool(payload.get("restart", True))
+        if restart:
+            schedule_restart(1.0)
+        return {
+            "ok": True, "updated": True, "restarting": restart,
+            "rebuilt": rebuilt, "version": after,
+            "commit": after["commit"], "short_commit": after["short_commit"],
+            "badge": after["badge"],
+            "message": "Updated to latest ArkForge; rebuilding complete.",
+        }
 
 
 def starter_text() -> str:
@@ -2049,6 +2201,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(204, b"", "image/x-icon")
             elif path == "/api/hardware":
                 self.send_json(hardware_info())
+            elif path == "/api/version":
+                q = urllib.parse.parse_qs(u.query)
+                force = bool(q.get("refresh") or q.get("force"))
+                self.send_json(git_version_info(fetch=True, force=force))
             elif path == "/api/health":
                 self.send_json({
                     "ok": True, "version": VERSION, "core": str(CORE),
@@ -2194,7 +2350,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         payload = self.read_json()
         try:
-            if path == "/api/hardware":
+            if path == "/api/update":
+                self.send_json(update_from_git(payload))
+            elif path == "/api/hardware":
                 info = update_hardware(payload)
                 BUS.publish({"event": "hardware", "hardware": info})
                 self.send_json(info)

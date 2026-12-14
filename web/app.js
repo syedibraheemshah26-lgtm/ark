@@ -33,6 +33,7 @@
     estimate: null,
     health: null,
     hardware: null,
+    version: null,
     movePreview: null,
     lastStep: 0,
     startLoss: null,
@@ -1569,6 +1570,66 @@
     pill.innerHTML = `<i class="dot"></i> ${ok ? "core online" : "reconnecting"}`;
   }
 
+  function renderVersion(v) {
+    S.version = v || null;
+    const pill = $("#versionPill");
+    const btn = $("#updateBtn");
+    if (!v) {
+      pill.textContent = "v— • unknown";
+      btn.textContent = "Check / Pull Latest Update";
+      return;
+    }
+    pill.textContent = v.badge || `v${v.version || "?"} • ${v.short_commit || "unknown"}`;
+    pill.classList.toggle("has-update", !!v.update_available);
+    pill.title = v.update_available
+      ? `${v.behind} new commit${v.behind === 1 ? "" : "s"} on origin/main`
+      : (v.error ? v.error : "ArkForge is up to date");
+    btn.textContent = v.update_available ? "Update Now" : "Check / Pull Latest Update";
+    btn.title = v.error ? v.error : (v.can_update ? "Pull latest and rebuild" : "");
+  }
+
+  async function loadVersion(force = false) {
+    try {
+      const v = await api(`/api/version${force ? "?refresh=1" : ""}`);
+      renderVersion(v);
+      return v;
+    } catch (e) {
+      renderVersion(null);
+      return null;
+    }
+  }
+
+  async function updateArkforge() {
+    const btn = $("#updateBtn");
+    let v = S.version;
+    if (!v || !v.update_available) {
+      btn.disabled = true;
+      btn.textContent = "Checking…";
+      v = await loadVersion(true);
+      btn.disabled = false;
+      if (!v) { toast("Could not check for updates", "error"); return; }
+      if (!v.update_available) {
+        toast(v.error ? `Up to date check: ${v.error}` : "ArkForge is already up to date", "ok");
+        return;
+      }
+    }
+    if (!confirm(`Update ArkForge to ${v.short_remote_commit || "latest"}? The core will rebuild and the server will restart.`)) return;
+    btn.disabled = true;
+    btn.textContent = "Updating…";
+    try {
+      const r = await api("/api/update", { method: "POST", body: JSON.stringify({ restart: true }) });
+      toast(r.updated ? "Updated · rebuilding complete · restarting…" : "Already up to date", "ok");
+      if (r.restarting) setTimeout(() => location.reload(), 3000);
+      else { renderVersion(r.version); btn.disabled = false; }
+    } catch (e) {
+      toast(e.message, "error");
+      btn.disabled = false;
+      btn.textContent = "Update Now";
+      setTimeout(() => loadVersion(true), 1200);
+    }
+  }
+  $("#updateBtn").addEventListener("click", updateArkforge);
+
   // ---------------------------------------------------------------- models refresh
   async function refreshModels(full = true) {
     try {
@@ -1628,6 +1689,7 @@
     redrawCharts();
     connectSSE();
     refreshScout();
+    loadVersion(false);
     setInterval(refreshScout, 5000);
   }
 

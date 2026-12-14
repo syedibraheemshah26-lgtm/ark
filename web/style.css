@@ -910,3 +910,16 @@ a { color: inherit; }
   .storage-facts, .hw-row { grid-template-columns: 1fr; }
   .hw-value { text-align: left; }
 }
+
+/* ---------------------------------------------------------- self update */
+.side-update {
+  display: flex; flex-direction: column; gap: 7px;
+  margin-top: 9px;
+}
+.version-pill { justify-content: center; border-color: #223049; color: #9fb4cc; }
+.version-pill.has-update {
+  border-color: rgba(56,232,255,.4);
+  background: rgba(56,232,255,.08);
+  color: #dffcff;
+}
+.side-update .btn { width: 100%; min-height: 30px; font-size: 10.5px; }
