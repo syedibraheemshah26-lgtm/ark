@@ -15,7 +15,7 @@
   --orange: #ff9f43;
   --red: #ff6b81;
   --radius: 18px;
-  --shadow: 0 22px 70px rgba(0, 0, 0, .42);
+  --shadow: 0 8px 24px rgba(0, 0, 0, .28);
 }
 
 * { box-sizing: border-box; }
@@ -64,7 +64,6 @@ a { color: inherit; }
   padding: 20px 16px 14px;
   background: linear-gradient(180deg, rgba(11, 15, 24, .98), rgba(7, 9, 15, .96));
   border-right: 1px solid var(--line);
-  backdrop-filter: blur(18px);
   z-index: 30;
 }
 .side-head { display: flex; align-items: center; gap: 11px; padding: 2px 4px 6px; }
@@ -77,7 +76,7 @@ a { color: inherit; }
   color: var(--cyan);
   font-size: 22px;
   font-weight: 800;
-  box-shadow: 0 0 28px rgba(56, 232, 255, .16);
+  box-shadow: none;
 }
 .brand-text h1 { margin: 0; font-size: 15px; letter-spacing: .18em; font-weight: 800; }
 .brand-text p { margin: 1px 0 0; color: var(--muted); font-size: 11px; letter-spacing: .04em; }
@@ -680,7 +679,6 @@ a { color: inherit; }
   display: flex; align-items: flex-start; justify-content: center;
   padding: 4vh 18px;
   background: rgba(3, 6, 11, .74);
-  backdrop-filter: blur(7px);
   overflow-y: auto;
 }
 .modal-card {
@@ -690,7 +688,7 @@ a { color: inherit; }
   border: 1px solid #2a3850;
   border-radius: 22px;
   background: linear-gradient(180deg, #111827, #0b1019);
-  box-shadow: 0 30px 100px rgba(0, 0, 0, .6);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .38);
 }
 .modal-card.narrow { width: min(520px, 100%); }
 .modal-card h2 { margin: 4px 0 4px; font-size: 25px; letter-spacing: -.03em; }
@@ -757,7 +755,6 @@ a { color: inherit; }
     width: min(86vw, 320px);
     transform: translateX(-100%);
     transition: transform .22s cubic-bezier(.2, .8, .2, 1);
-    box-shadow: 24px 0 70px rgba(0, 0, 0, .55);
   }
   .sidebar.open { transform: translateX(0); }
   .menu-btn { display: inline-grid; place-items: center; }
@@ -1046,4 +1043,71 @@ a { color: inherit; }
   background: rgba(0,0,0,.22);
   color: var(--text, #eef4ff);
   text-align: right;
+}
+
+
+/* ---------------------------------------------------------- low-end friendly UI */
+.chart-card canvas {
+  display: block;
+  width: 100%;
+  height: 190px;
+  border-radius: 10px;
+  background: #080c13;
+}
+.chart-card.small canvas { height: 130px; }
+.advanced-box {
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #0b111b;
+}
+.advanced-box summary {
+  cursor: pointer;
+  padding: 10px 12px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  list-style: none;
+}
+.advanced-box summary::-webkit-details-marker { display: none; }
+.advanced-box summary::before { content: "▸ "; color: var(--cyan); }
+.advanced-box[open] summary::before { content: "▾ "; }
+.advanced-box summary span { color: var(--dim); font-weight: 500; margin-left: 6px; }
+.advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 0 12px 12px;
+}
+.advanced-grid label, .field small { display: block; color: var(--muted); font-size: 11px; }
+.advanced-grid small { display: block; color: var(--dim); font-size: 10px; margin: 2px 0 4px; }
+.compact-advanced { margin: 8px 0; }
+.modal-hw-card {
+  margin: 14px 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #0c121c;
+}
+.modal-advanced { margin-top: 12px; }
+
+/* Explicit high-contrast form controls (fixes dark-on-dark inputs). */
+input:not([type="checkbox"]):not([type="range"]):not([type="file"]),
+select,
+textarea,
+option {
+  background: #141923 !important;
+  color: #f1f5f9 !important;
+  border: 1px solid #2e384d !important;
+  border-radius: 9px;
+}
+input::placeholder, textarea::placeholder { color: #8b9bb3 !important; }
+select option { background: #141923; color: #f1f5f9; }
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--cyan) !important;
+}
+@media (max-width: 640px) {
+  .advanced-grid { grid-template-columns: 1fr; }
+  .chart-card canvas { height: 150px; }
 }

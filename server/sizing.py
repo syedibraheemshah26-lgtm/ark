@@ -164,7 +164,16 @@ def _solve_physical(physical_target: int, vocab: int, quant: str,
             continue
         for ff_mult in (2, 3, 4):
             ff = d * ff_mult
-            for layers in range(2, MAX_LAYERS + 1):
+            if target >= 100_000_000:
+                base_phys = _physical(d, ff, 0, vocab, heads, kv_heads)
+                per_layer = max(1, _physical(d, ff, 1, vocab, heads, kv_heads) - base_phys)
+                ideal = int(round((target - base_phys) / per_layer))
+                lo = max(2, ideal - 4)
+                hi = min(MAX_LAYERS, ideal + 4)
+                layer_range = range(lo, hi + 1) if hi >= lo else ()
+            else:
+                layer_range = range(2, MAX_LAYERS + 1)
+            for layers in layer_range:
                 phys = _physical(d, ff, layers, vocab, heads, kv_heads)
                 err = abs(phys - target) / target
                 if err > 0.18:
@@ -194,9 +203,20 @@ def estimate_shape(target_params, quant: str | None = None,
         min_loops = 2
     elif target <= 30_000_000:
         min_loops = 8
+    elif target <= 100_000_000:
+        min_loops = 8
     elif target <= 500_000_000:
-        min_loops = 16
+        min_loops = 64
+    elif target <= 2_000_000_000:
+        # Keep the 2B default brain small enough to answer a training step in
+        # well under a second on a potato laptop; depth comes from loops.
+        min_loops = 512
+    elif target <= 10_000_000_000:
+        # The Deep Folded 10B preset stays near its ~320 MB disk promise.
+        min_loops = 8
     else:
+        # Above 10B the explicit disk budget decides folding; without one the
+        # full-fidelity model remains available for the frontier estimator.
         min_loops = 1
     if tiny:
         quant = "fp32"
@@ -240,6 +260,14 @@ def estimate_shape(target_params, quant: str | None = None,
     if tiny and virtual >= int(target * 0.95):
         fidelity, fidelity_label = 100.0, "Full Fidelity · 0% capacity degradation"
     max_target = phys * CAPACITY_LOOPS
+    if target >= 10_000_000_000:
+        start_loops, start_ctx = 8, 256
+    elif target >= 500_000_000:
+        start_loops, start_ctx = 4, 128
+    elif target >= 30_000_000:
+        start_loops, start_ctx = 2, 128
+    else:
+        start_loops, start_ctx = 1, 64
     return {
         "target_params": int(target),
         "target_label": fmt_params(target),
@@ -273,7 +301,8 @@ def estimate_shape(target_params, quant: str | None = None,
         "max_target_params": int(max_target),
         "max_target_label": fmt_params(max_target),
         "max_seq": 8192 if target >= 8_000_000_000 else (4096 if target >= 2_000_000_000 else 2048),
-        "start_ctx": 64,
+        "start_ctx": start_ctx,
+        "start_loops": start_loops,
         "tile_mezo": False,
         "trainer": "rls_local",
         "rls": True,
@@ -338,11 +367,18 @@ def frontier_horizon(params: int | float) -> dict:
             math.log(500_000_000) - math.log(100_000_000))
         tokens = _log_lerp(50_000_000_000, 250_000_000_000, frac)
         curve = "100M-500M frontier ramp"
-    elif p <= 10_000_000_000:
+    elif p <= 2_000_000_000:
+        # A 2B brain is the first serious frontier point.  Log interpolation
+        # with an explicit 3.3T anchor avoids the too-linear 1.67T result.
         frac = (math.log(p) - math.log(500_000_000)) / (
-            math.log(10_000_000_000) - math.log(500_000_000))
-        tokens = _log_lerp(250_000_000_000, FRONTIER_SATURATION, frac)
-        curve = "500M-10B overtraining ramp"
+            math.log(2_000_000_000) - math.log(500_000_000))
+        tokens = _log_lerp(250_000_000_000, 3_300_000_000_000, frac)
+        curve = "500M-2B frontier ramp"
+    elif p <= 10_000_000_000:
+        frac = (math.log(p) - math.log(2_000_000_000)) / (
+            math.log(10_000_000_000) - math.log(2_000_000_000))
+        tokens = _log_lerp(3_300_000_000_000, FRONTIER_SATURATION, frac)
+        curve = "2B-10B overtraining ramp"
     else:
         tokens = FRONTIER_SATURATION
         curve = "10B-1T+ frontier saturation"

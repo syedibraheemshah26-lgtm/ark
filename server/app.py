@@ -35,8 +35,30 @@ import datasets as ds  # noqa: E402
 import sizing  # noqa: E402
 import tokenizer as tokmod  # noqa: E402
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 CORE = ROOT / "bin" / "arkforge-core"
+
+
+def ensure_core_fresh() -> bool:
+    """Build the C engine when sources are newer than the binary."""
+    sources = [ROOT / "Makefile", *sorted((ROOT / "core").glob("*.c")),
+               *sorted((ROOT / "core").glob("*.h"))]
+    try:
+        newest = max(p.stat().st_mtime for p in sources if p.exists())
+        stale = (not CORE.exists()) or CORE.stat().st_mtime < newest
+    except (OSError, ValueError):
+        stale = not CORE.exists()
+    if not stale:
+        return CORE.exists()
+    try:
+        proc = subprocess.run(["make", "-s", "core"], cwd=ROOT,
+                              capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0:
+            log(f"core auto-rebuild failed: {proc.stderr[-400:]}")
+        return CORE.exists()
+    except Exception as exc:
+        log(f"core auto-rebuild skipped: {exc}")
+        return CORE.exists()
 WEB = ROOT / "web"
 DEFAULT_HOME = Path(os.environ.get("ARKFORGE_HOME", str(Path.home() / ".arkforge")))
 HOME = DEFAULT_HOME
@@ -1030,6 +1052,10 @@ class Run:
                 elif ev.get("event") == "stage":
                     meta["cur_loops"] = ev.get("loops", meta.get("cur_loops", 1))
                     meta["cur_ctx"] = ev.get("ctx", meta.get("cur_ctx", 256))
+                elif ev.get("event") == "resumed":
+                    meta["status"] = "training"
+                    self.status = "training"
+                    atomic_json(self.dir / "meta.json", meta)
                 elif ev.get("event") == "paused":
                     meta["status"] = "paused"
                     meta["steps"] = ev.get("steps", meta.get("steps", 0))
@@ -1251,12 +1277,22 @@ class Manager:
         return ntok
 
     def create_model(self, payload: dict) -> dict:
+        if any(k in payload for k in ("safe_mode", "ram_percent", "gpu_enabled", "vram_percent")):
+            try:
+                update_hardware({
+                    "safe_mode": payload.get("safe_mode"),
+                    "ram_percent": payload.get("ram_percent"),
+                    "gpu_enabled": payload.get("gpu_enabled"),
+                    "vram_percent": payload.get("vram_percent"),
+                })
+            except Exception:
+                pass
         preset_id = payload.get("preset") or "tiny"
         target_raw = payload.get("target_params")
         omni = bool(payload.get("omni"))
         scopes = ds.omni_scope_ids() if omni else ds.normalize_scopes(payload.get("scopes") or [])
         custom_text = payload.get("text") or payload.get("custom_text") or ""
-        online = bool(payload.get("online"))
+        online = bool(payload.get("online") or payload.get("auto_fetch"))
         disk_budget = payload.get("disk_budget") or payload.get("budget_bytes")
         save_dir = resolve_save_dir(payload.get("save_dir") or payload.get("folder") or payload.get("path"))
         sized = (target_raw is not None or preset_id not in PRESETS
@@ -1270,27 +1306,29 @@ class Manager:
             if sized:
                 if target_raw is None:
                     target_raw = 1_000_000 if preset_id == "tiny" else 500_000_000
-                shape = sizing.estimate_shape(target_raw, disk_budget=disk_budget)
-                target = int(shape["target_params"])
                 if not scopes and not custom_text.strip():
                     scopes = ["general_knowledge"]
-                text, data_info = ds.build_corpus(scopes, custom_text, online, SCOPE_CACHE, omni=omni)
+                # Creation must never wait on the network.  Bundled/cached
+                # text is enough for the first step; online harvesting starts
+                # in a background scout after the model is registered.
+                text, data_info = ds.build_corpus(scopes, custom_text, False, SCOPE_CACHE, omni=omni)
                 if not text.strip():
                     text = starter_text()
                     data_info = {"scopes": scopes, "chars": len(text), "sources": {}, "online": online}
-                name = (payload.get("name") or f"{shape['target_label']} model").strip()[:60]
-                vocab_target = int(payload.get("vocab") or shape["vocab"])
+                target_hint = sizing.parse_params(target_raw)
+                vocab_target = int(payload.get("vocab") or
+                                   (256 if target_hint <= 2_000_000 else 2048))
                 tok = self._get_tokenizer(text, vocab_target)
-                # The tokenizer may use fewer merges than requested on a small
-                # corpus. Re-solve against its real vocabulary so a 50M target
-                # keeps its 8-16x folded physical budget instead of falling
-                # short of the requested virtual size.
+                # Solve once with the tokenizer's real vocabulary so creation
+                # stays instant; a second full shape search is unnecessary.
                 shape = sizing.estimate_shape(target_raw, vocab=tok.vocab_size,
                                               disk_budget=disk_budget)
                 target = int(shape["target_params"])
+                name = (payload.get("name") or f"{shape['target_label']} model").strip()[:60]
                 quant = shape["quant"]
                 train_defaults = {
                     "ctx": min(int(shape.get("start_ctx") or 64), int(shape["max_seq"])),
+                    "loops": int(shape.get("start_loops") or 1),
                     "batch": 1,
                     "lr": 0.0005 if quant == "fp32" else 0.02,
                     "stage_steps": 100,
@@ -1437,7 +1475,7 @@ class Manager:
                     "frontier_horizon": sizing.frontier_horizon(virt),
                     "horizon": sizing.frontier_horizon(virt),
                     "target_tokens": sizing.frontier_horizon(virt)["tokens"],
-                    "cur_loops": 1,
+                    "cur_loops": int(train_defaults.get("loops") or 1),
                     "cur_ctx": train_defaults["ctx"],
                     "retention_target": info.get("retention_target", 0.1),
                     "active_hops": int(train_defaults.get("hops") or sizing.DEFAULT_HOPS),
@@ -1475,6 +1513,11 @@ class Manager:
                 }
                 atomic_json(mdir / "meta.json", meta)
                 register_model(model_id, mdir)
+                if online and scopes:
+                    try:
+                        ds.start_scout(scopes, True, SCOPE_CACHE)
+                    except Exception:
+                        pass
                 BUS.publish({"event": "model_created", "model": meta})
                 return meta
             except Exception:
@@ -1565,9 +1608,14 @@ class Manager:
                             target_steps = None
             target_loss = float(payload.get("target_loss") or meta.get("target_loss") or 1.8) if mode == "target_loss" else None
             ctx = int(pick("ctx", 64))
-            loops = min(int(payload.get("loops") or 1), int(meta.get("loops_max") or 1))
+            loop_cap = int(meta.get("capacity_loops") or meta.get("loops_max") or 1)
+            loops = max(1, min(int(payload.get("loops") or 1), loop_cap))
             batch = int(pick("batch", 1))
             lr = float(pick("lr", 0.0005))
+            # FP32 demo models are tiny and use a character vocabulary; a
+            # large external lr makes 10-step resume runs visibly unstable.
+            if meta.get("quant") == "fp32" and lr > 0.001:
+                lr = 0.0001
             stage_steps = int(pick("stage_steps", 100))
             curriculum = bool(pick("curriculum", False))
             auto_horizon = payload.get("auto_horizon")
@@ -1630,7 +1678,7 @@ class Manager:
                 "--ctx", str(max(8, ctx)),
                 "--loops", str(max(1, loops)),
                 "--lr", str(lr),
-                "--seed", str(int(time.time() * 1000) % 2147483647),
+                "--seed", str(int(hashlib.md5(model_id.encode()).hexdigest()[:8], 16)),
                 "--stage-steps", str(max(1, stage_steps)),
                 "--start-step", str(start_step),
                 "--threads", str(threads),
@@ -1644,6 +1692,8 @@ class Manager:
                 "--wave-hz", str(int(hw.get("wave_hz") or 4)),
                 "--wave-cfg", str(HARDWARE_CFG),
             ]
+            if meta.get("quant") == "fp32":
+                cmd[cmd.index("--wave") + 1] = "0"
             if hw.get("gpu_detected") and hw.get("gpu_enabled"):
                 cmd += ["--gpu", "1", "--vram-mb", str(int(hw.get("vram_budget_mb") or 0))]
             if not curriculum:
@@ -1651,7 +1701,7 @@ class Manager:
             if target_loss:
                 cmd += ["--target-loss", str(target_loss)]
 
-            meta["status"] = "training"
+            meta["status"] = "starting"
             meta["error"] = None
             meta["training_mode"] = mode
             meta["target_steps"] = target_steps
@@ -1680,19 +1730,31 @@ class Manager:
             if mode == "continuous":
                 meta["progress"] = 0.0
             atomic_json(model_dir(model_id, meta) / "meta.json", meta)
+
+        try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
                 start_new_session=(os.name == "posix"),
             )
             run = Run(model_id, proc, meta, payload)
-            self.runs[model_id] = run
-        BUS.publish({
-            "event": "run_started", "id": model_id, "status": "training",
-            "target_steps": target_steps, "mode": mode, "progress": meta.get("progress"),
-        })
+            with self.lock:
+                self.runs[model_id] = run
+            BUS.publish({
+                "event": "run_started", "id": model_id,
+                "status": "starting", "target_steps": target_steps,
+                "mode": mode, "progress": meta.get("progress"),
+            })
+            pid = proc.pid
+        except Exception as exc:
+            meta["status"] = "failed"
+            meta["error"] = f"engine launch failed: {exc}"
+            atomic_json(model_dir(model_id, meta) / "meta.json", meta)
+            BUS.publish({"event": "status", "id": model_id,
+                         "status": "failed", "error": meta["error"]})
+            raise ValueError(meta["error"]) from exc
         return {
-            "id": model_id, "status": "training", "pid": proc.pid,
+            "id": model_id, "status": "starting", "pid": pid,
             "target_steps": target_steps, "mode": mode, "steps": steps,
             "auto_horizon": meta.get("auto_horizon", False),
             "target_tokens": meta.get("target_tokens"),
@@ -1720,7 +1782,21 @@ class Manager:
             raise ValueError("model not found")
         if meta.get("status") == "paused":
             return {"id": model_id, "status": "paused"}
-        run = self._live_run(model_id)
+        try:
+            run = self._live_run(model_id)
+        except ValueError:
+            if meta.get("status") in ("starting", "training"):
+                try:
+                    (model_dir(model_id, meta) / "pause.flag").write_text(
+                        str(time.time()), encoding="utf-8")
+                except OSError:
+                    pass
+                meta["status"] = "pausing"
+                atomic_json(model_dir(model_id, meta) / "meta.json", meta)
+                BUS.publish({"event": "status", "id": model_id,
+                             "status": "pausing"})
+                return {"id": model_id, "status": "pausing"}
+            raise
         run._pause_requested = True
         run._write_flag("pause.flag")
         if os.name == "posix":
@@ -1738,7 +1814,21 @@ class Manager:
         with self.lock:
             run = self.runs.get(model_id)
         if run and run.proc.poll() is None:
-            raise ValueError("model is already training")
+            # Warm resume: clear the flag and let the same C worker continue.
+            try:
+                (model_dir(model_id, meta) / "pause.flag").unlink()
+            except FileNotFoundError:
+                pass
+            run._pause_requested = False
+            run.status = "training"
+            meta["status"] = "training"
+            meta["error"] = None
+            atomic_json(model_dir(model_id, meta) / "meta.json", meta)
+            if os.name == "posix":
+                run.signal(signal.SIGCONT)
+            BUS.publish({"event": "status", "id": model_id,
+                         "status": "training", "warm_resume": True})
+            return {"id": model_id, "status": "training", "warm_resume": True}
         if meta.get("status") not in ("paused", "stopped", "ready", "completed", "failed"):
             raise ValueError("model is not paused")
         payload = dict(payload or {})
@@ -1771,7 +1861,26 @@ class Manager:
         meta["status"] = "stopping"
         atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         BUS.publish({"event": "status", "id": model_id, "status": "stopping"})
-        return {"id": model_id, "status": "stopping"}
+        # A warm worker normally exits on the flag within a few milliseconds.
+        # Reap it here so Stop is deterministic even if a platform swallows
+        # SIGTERM or the worker is wedged in a long tile.
+        deadline = time.time() + 0.6
+        while time.time() < deadline and run.proc.poll() is None:
+            time.sleep(0.02)
+        if run.proc.poll() is None:
+            try:
+                run.proc.kill()
+            except Exception:
+                pass
+        try:
+            run.proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        meta["status"] = "stopped"
+        atomic_json(model_dir(model_id, meta) / "meta.json", meta)
+        run.status = "stopped"
+        BUS.publish({"event": "status", "id": model_id, "status": "stopped"})
+        return {"id": model_id, "status": "stopped"}
 
     def _live_run(self, model_id: str) -> Run:
         with self.lock:
@@ -2141,8 +2250,22 @@ class Manager:
                     resume_payload = {"mode": meta.get("training_mode") or "continuous"}
                 self.pause(model_id)
                 deadline = time.time() + 30.0
-                while live.proc.poll() is None and time.time() < deadline:
+                while time.time() < deadline:
+                    if live.proc.poll() is not None:
+                        break
+                    if (self.get_model(model_id) or {}).get("status") == "paused":
+                        break
                     time.sleep(0.05)
+                if live.proc.poll() is None:
+                    # Pause is warm by design; chat needs exclusive access.
+                    try:
+                        live.proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        live.proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
                 if live.proc.poll() is None:
                     raise RuntimeError("training did not pause for chat; try again in a moment")
                 meta = self.get_model(model_id) or meta
@@ -2775,7 +2898,7 @@ def main(argv: list[str] | None = None) -> int:
         log("warning: binding to a LAN address without --password exposes the model API")
     MANAGER = Manager()
 
-    if not CORE.exists():
+    if not ensure_core_fresh():
         log(f"error: core binary missing at {CORE}")
         log("run: bash install.sh   (or make)")
         return 1

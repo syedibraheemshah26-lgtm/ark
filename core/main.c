@@ -5,6 +5,17 @@
 #include <inttypes.h>
 #include <signal.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <windows.h>
+#define ark_usleep(us) Sleep((DWORD)((us) / 1000))
+#else
+#include <time.h>
+#define ark_usleep(us) do { \
+    struct timespec _ark_ts = { (time_t)((us) / 1000000), \
+                                (long)(((us) % 1000000) * 1000) }; \
+    nanosleep(&_ark_ts, NULL); \
+} while (0)
+#endif
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -180,6 +191,8 @@ int ark_cmd_create(int argc, char **argv)
     int rc = ark_model_create(out, &h, verbose);
     if (rc != 0) {
         printf("{\"event\":\"error\",\"message\":\"create failed\",\"code\":%d}\n", rc);
+        fprintf(stderr, "{\"event\":\"error\",\"message\":\"create failed\",\"code\":%d}\n", rc);
+        fflush(stderr);
         return 1;
     }
     uint64_t bytes = file_size(out);
@@ -397,7 +410,9 @@ int ark_cmd_train(int argc, char **argv)
         return 1;
     }
 
-    if (max_loops <= 0 || max_loops > (int)m.hdr.n_loops_max) max_loops = (int)m.hdr.n_loops_max;
+    uint32_t loop_cap = m.hdr.reserved[0] ? m.hdr.reserved[0] : m.hdr.n_loops_max;
+    if (loop_cap < m.hdr.n_loops_max) loop_cap = m.hdr.n_loops_max;
+    if (max_loops <= 0 || max_loops > (int)loop_cap) max_loops = (int)loop_cap;
     if (loops < 1) loops = 1;
     if (loops > max_loops) loops = max_loops;
     if (B < 1) B = 1;
@@ -495,7 +510,25 @@ int ark_cmd_train(int argc, char **argv)
     for (uint64_t step = 1; step <= steps; ++step) {
         if (g_stop) break;
         if (file_exists(stop_flag)) { g_stop = 1; break; }
-        if (file_exists(pause_flag)) { paused = 1; break; }
+        if (file_exists(pause_flag)) {
+            paused = 1;
+            printf("{\"event\":\"paused\",\"steps\":%" PRIu64
+                   ",\"tokens\":%" PRIu64 ",\"loss\":%.5f,\"elapsed\":%.2f"
+                   ",\"loops\":%d,\"ctx\":%d,\"ram_mb\":%.1f}\n",
+                   m.hdr.train_steps, m.hdr.train_tokens, (double)last_loss,
+                   ark_now_sec() - t0, loops, T, ark_rss_mb());
+            fflush(stdout);
+            /* Keep the worker and its pinned tiles warm.  Resume clears the
+               flag and the same process continues at the next token step. */
+            while (file_exists(pause_flag) && !g_stop &&
+                   !file_exists(stop_flag)) ark_usleep(25000);
+            if (g_stop || file_exists(stop_flag)) { g_stop = 1; break; }
+            paused = 0;
+            printf("{\"event\":\"resumed\",\"steps\":%" PRIu64
+                   ",\"tokens\":%" PRIu64 "}\n",
+                   m.hdr.train_steps, m.hdr.train_tokens);
+            fflush(stdout);
+        }
 
         if (threads_cfg && *threads_cfg) {
             int nt = read_threads_cfg(threads_cfg, threads);

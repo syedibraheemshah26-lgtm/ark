@@ -195,8 +195,10 @@
     return "";
   }
   function statusText(st) {
+    if (st === "starting") return "waking engine…";
     if (st === "pausing") return "pausing…";
     if (st === "stopping") return "stopping…";
+    if (st === "training") return "training";
     return st || "ready";
   }
 
@@ -486,7 +488,7 @@
 
   function renderTrainScopes(m, full) {
     if (!m) return;
-    const busy = ["training", "pausing", "stopping"].includes(m.status);
+    const busy = ["starting", "training", "pausing", "stopping"].includes(m.status);
     if (!S.scopeDirty) S.selectedScopes = [...(m.scopes || [])];
     renderScopeLibrary("", S.selectedScopes, busy);
     const ob = $("#omniBtn");
@@ -713,7 +715,7 @@
     $("#depthLabel").textContent = `${m.loops_max || 1}× folded`;
     $$("#loopLadder span").forEach((s) => s.classList.toggle("active", +s.dataset.k === Number(m.loops_max || 1)));
 
-    const busy = ["training", "pausing", "stopping"].includes(m.status);
+    const busy = ["starting", "training", "pausing", "stopping"].includes(m.status);
     $("#expandBtn").disabled = busy;
     $("#expandHint").textContent = busy ? "Pause training to expand capacity without losing weights." : `You can expand up to ${m.max_target_label || "—"} without starting over.`;
 
@@ -725,7 +727,7 @@
       const d = m.train_defaults || {};
       $("#trainMode").value = m.training_mode && m.training_mode !== "custom" ? m.training_mode : "continuous";
       $("#trainCtx").value = d.ctx || m.cur_ctx || 256;
-      $("#startLoops").value = m.cur_loops || 1;
+      $("#startLoops").value = d.loops || m.cur_loops || 1;
       $("#targetLoss").value = m.target_loss || 1.8;
       $("#lossTargetWrap").hidden = $("#trainMode").value !== "target_loss";
       $("#sessionHint").textContent = $("#trainMode").selectedOptions[0]?.textContent || "Train smoothly until you pause";
@@ -739,14 +741,15 @@
 
     const st = m.status || "ready";
     $("#startBtn").hidden = st !== "ready";
-    $("#pauseBtn").hidden = st !== "training";
+    $("#pauseBtn").hidden = !["starting", "training", "pausing"].includes(st);
+    $("#pauseBtn").textContent = st === "pausing" ? "Pausing…" : "Pause";
     $("#resumeBtn").hidden = !["paused", "stopped", "completed", "failed"].includes(st);
     $("#resumeBtn").textContent = st === "completed" ? "Continue training" : "Resume training";
-    $("#stopBtn").hidden = !["training", "paused", "pausing", "stopping"].includes(st);
+    $("#stopBtn").hidden = !["starting", "training", "paused", "pausing", "stopping"].includes(st);
     $("#startBtn").disabled = S.scopeDirty;
-    $("#pauseBtn").disabled = st !== "training";
+    $("#pauseBtn").disabled = !["starting", "training"].includes(st);
     $("#resumeBtn").disabled = S.scopeDirty;
-    $("#stopBtn").disabled = !["training", "paused"].includes(st);
+    $("#stopBtn").disabled = !["starting", "training", "paused"].includes(st);
 
     updateProgressUI(
       Number(m.progress) || 0,
@@ -779,7 +782,7 @@
     $("#diskSizeLabel").textContent = `now ${fmtBytes(m.disk_bytes)} · ${m.loops_max || 1}× folded · ${fmtNum(m.physical_params || 0)} physical`;
     $("#diskFidelityLabel").textContent = `${pct.toFixed(0)}% ${fidelityLabel(pct)}`;
     $("#diskFidelityBar").style.width = `${clamp(pct, 0, 100)}%`;
-    const busy = ["training", "pausing", "stopping"].includes(m.status);
+    const busy = ["starting", "training", "pausing", "stopping"].includes(m.status);
     $("#applyDiskBtn").disabled = busy;
     $("#diskSlider").disabled = busy;
     $("#diskHint").textContent = busy ? "Pause training before repacking" : "Drag left to squeeze · right to restore full fidelity";
@@ -837,8 +840,18 @@
       waveHz.value = h.wave_hz ?? 4;
       waveHz.disabled = h.wave_enabled === false;
       const hz = Number(h.wave_hz) || 4;
-      $("#waveHzOut").textContent = `${hz} Hz / ${Math.round(1000 / hz)}ms`;
-      $("#waveValue").textContent = h.wave_enabled === false ? "off" : `${hz} Hz`;
+      $("#waveHzOut").textContent = h.wave_enabled === false ? "Auto · off" : `Auto · ${hz}/sec`;
+      $("#waveValue").textContent = h.wave_enabled === false ? "off" : `Auto · ${hz}/sec`;
+    }
+    const newSafe = $("#newSafeMode");
+    if (newSafe) {
+      newSafe.checked = !!h.safe_mode;
+      $("#newRamPercent").value = h.ram_percent ?? 50;
+      const newGpu = $("#newGpuToggle");
+      newGpu.value = h.gpu_enabled ? "on" : "off";
+      newGpu.disabled = !h.gpu_detected;
+      $("#newVramPercent").value = h.vram_percent ?? 60;
+      $("#newVramPercent").disabled = !h.gpu_enabled;
     }
     const gpu = $("#gpuToggle");
     gpu.disabled = !h.gpu_detected;
@@ -909,9 +922,24 @@
     return { progress: clamp(1 - Math.exp(-step / 2500), 0, 1), eta: null };
   }
 
+  function optimisticRunning() {
+    if (!S.selected) return;
+    S.selected.status = "starting";
+    S.selected.progress = Number(S.selected.progress) || 0;
+    renderTrain(S.selected, false);
+    $("#startBtn").hidden = true;
+    $("#resumeBtn").hidden = true;
+    $("#pauseBtn").hidden = false;
+    $("#pauseBtn").disabled = false;
+    $("#stopBtn").hidden = false;
+    $("#progressLabel").textContent = "Waking engine & running Step 1…";
+    $("#progressPct").textContent = "1%";
+  }
+
   function startTraining() {
     if (!S.selected) return;
     if (S.scopeDirty) { toast("Apply or discard scope changes first", "error"); return; }
+    optimisticRunning();
     const mode = $("#trainMode").value;
     const auto = $("#autoHorizon").checked;
     const body = {
@@ -925,7 +953,7 @@
     if (mode === "target_loss") body.target_loss = +$("#targetLoss").value || 1.8;
     api("/api/train/start", { method: "POST", body: JSON.stringify(body) })
       .then(() => { toast("Training started", "ok"); refreshModels(); })
-      .catch((e) => toast(e.message, "error"));
+      .catch((e) => { toast(e.message, "error"); if (S.selected) { S.selected.status = "ready"; renderTrain(S.selected, false); } refreshModels(false); });
   }
 
   function resumeTraining() {
@@ -934,6 +962,7 @@
     doResume();
   }
   function doResume() {
+    optimisticRunning();
     const mode = $("#trainMode").value;
     const auto = $("#autoHorizon").checked;
     const body = { id: S.selected.id, mode, loops: +$("#startLoops").value || 1, ctx: +$("#trainCtx").value || 256, auto_horizon: auto };
@@ -941,16 +970,20 @@
     if (mode === "target_loss") body.target_loss = +$("#targetLoss").value || 1.8;
     api("/api/train/resume", { method: "POST", body: JSON.stringify(body) })
       .then(() => { toast("Training resumed", "ok"); refreshModels(); })
-      .catch((e) => toast(e.message, "error"));
+      .catch((e) => { toast(e.message, "error"); if (S.selected) { S.selected.status = "ready"; renderTrain(S.selected, false); } refreshModels(false); });
   }
 
   $("#startBtn").addEventListener("click", startTraining);
   $("#resumeBtn").addEventListener("click", resumeTraining);
   $("#pauseBtn").addEventListener("click", () => {
     if (!S.selected) return;
+    S.selected.status = "pausing";
+    $("#pauseBtn").textContent = "Pausing…";
+    $("#pauseBtn").disabled = true;
+    $("#progressLabel").textContent = "Pausing safely — engine stays warm…";
     api("/api/train/pause", { method: "POST", body: JSON.stringify({ id: S.selected.id }) })
-      .then(() => { toast("Pausing after the current step…"); refreshModels(); })
-      .catch((e) => toast(e.message, "error"));
+      .then(() => { toast("Pausing after the current step…"); refreshModels(false); })
+      .catch((e) => { toast(e.message, "error"); if (S.selected) { S.selected.status = "training"; renderTrain(S.selected, false); } refreshModels(false); });
   });
   $("#stopBtn").addEventListener("click", () => {
     if (!S.selected) return;
@@ -1047,6 +1080,7 @@
     $("#newFileTags").innerHTML = "";
     $("#newMode").value = "continuous";
     $("#newLossWrap").hidden = true;
+    if (S.hardware) renderHardware(S.hardware);
     renderNewScopes();
     setNewTarget(1_000_000);
     loadFolder($("#newFolder").value || null);
@@ -1191,15 +1225,25 @@
           disk_budget: S.newBudget,
           save_dir: $("#newFolder").value.trim() || null,
           vocab: S.newTarget <= 2_000_000 ? 256 : 2048,
-          threads: +$("#newThreads").value || 4,
-          hops: +$("#newHops").value || 16,
+          safe_mode: $("#newSafeMode").checked,
+          ram_percent: +$("#newRamPercent").value || 50,
+          gpu_enabled: $("#newGpuToggle").value === "on",
+          vram_percent: +$("#newVramPercent").value || 60,
+          ...(+$("#newThreads").value ? { threads: +$("#newThreads").value } : {}),
+          ...(+$("#newHops").value ? { hops: +$("#newHops").value } : {}),
         }),
       });
       await refreshModels();
       await selectModel(meta.id);
       closeNew();
       toast(`Created ${meta.name} · ${fmtBytes(meta.disk_bytes)}`, "ok");
-      const body = { id: meta.id, mode, loops: 1, ctx: (meta.train_defaults || {}).ctx || 256 };
+      const defaults = meta.train_defaults || {};
+      const body = {
+        id: meta.id, mode,
+        loops: defaults.loops || 1,
+        ctx: defaults.ctx || 256,
+        auto_horizon: $("#autoHorizon").checked,
+      };
       if (mode === "target_loss") body.target_loss = +$("#newTargetLoss").value || 1.8;
       await api("/api/train/start", { method: "POST", body: JSON.stringify(body) });
       toast("Training started — watch it live", "ok");
@@ -1558,19 +1602,15 @@
     log.scrollTop = log.scrollHeight;
   }
 
-  function drawChart(svgId, series) {
-    const svg = $(svgId);
-    if (!svg) return;
-    const vb = svg.viewBox.baseVal;
-    const W = vb.width, H = vb.height;
-    const pad = { l: 34, r: 8, t: 10, b: 18 };
-    const grid = svg.querySelector(".chart-grid");
+  function drawChart(canvasId, series) {
+    const cv = $(canvasId);
+    if (!cv || !cv.getContext) return;
+    const ctx = cv.getContext("2d");
+    const W = cv.width, H = cv.height;
+    const pad = { l: 36, r: 8, t: 10, b: 18 };
+    ctx.clearRect(0, 0, W, H);
     const dataAll = series.flatMap((s) => s.data).filter((v) => Number.isFinite(v));
-    if (grid) grid.innerHTML = "";
-    if (!dataAll.length) {
-      series.forEach((s) => { const p = $("#" + s.id); if (p) p.setAttribute("d", ""); });
-      return;
-    }
+    if (!dataAll.length) return;
     let min = Math.min(...dataAll), max = Math.max(...dataAll);
     if (max - min < 1e-9) { min -= 0.5; max += 0.5; }
     const span = max - min;
@@ -1579,48 +1619,58 @@
     const X = (i) => pad.l + (W - pad.l - pad.r) * (i / (n - 1));
     const Y = (v) => pad.t + (H - pad.t - pad.b) * (1 - (v - min) / (max - min));
 
-    if (grid) {
-      for (let g = 0; g <= 4; g++) {
-        const yy = pad.t + (H - pad.t - pad.b) * (g / 4);
-        const line = document.createElementNS(NS, "line");
-        line.setAttribute("x1", pad.l); line.setAttribute("x2", W - pad.r);
-        line.setAttribute("y1", yy); line.setAttribute("y2", yy);
-        grid.appendChild(line);
-        const tx = document.createElementNS(NS, "text");
-        tx.setAttribute("x", 2); tx.setAttribute("y", yy + 3);
-        const val = max - (max - min) * (g / 4);
-        tx.textContent = Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(2);
-        grid.appendChild(tx);
-      }
+    ctx.strokeStyle = "#223047";
+    ctx.fillStyle = "#64748b";
+    ctx.font = "10px ui-monospace, monospace";
+    ctx.lineWidth = 1;
+    for (let g = 0; g <= 4; g++) {
+      const yy = pad.t + (H - pad.t - pad.b) * (g / 4);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, yy);
+      ctx.lineTo(W - pad.r, yy);
+      ctx.stroke();
+      const val = max - (max - min) * (g / 4);
+      ctx.fillText(Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(2), 2, yy + 3);
     }
 
-    series.forEach((s) => {
-      const path = $("#" + s.id);
-      if (!path) return;
-      const pts = s.data.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`);
-      if (pts.length < 2) { path.setAttribute("d", ""); return; }
-      const d = "M" + pts.join(" L");
-      path.setAttribute("d", d);
-      if (s.areaId) {
-        const area = $("#" + s.areaId);
-        if (area) area.setAttribute("d", `${d} L${X(s.data.length - 1).toFixed(1)},${(H - pad.b).toFixed(1)} L${X(0).toFixed(1)},${(H - pad.b).toFixed(1)} Z`);
+    const colors = ["#38e8ff", "#8b5cf6", "#3ddc97", "#ff9f43"];
+    series.forEach((s, si) => {
+      if (s.data.length < 2) return;
+      const color = s.color || colors[si % colors.length];
+      ctx.beginPath();
+      s.data.forEach((v, i) => {
+        const px = X(i), py = Y(v);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash(s.dash || []);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (s.areaId && series.indexOf(s) === 0) {
+        ctx.lineTo(X(s.data.length - 1), H - pad.b);
+        ctx.lineTo(X(0), H - pad.b);
+        ctx.closePath();
+        const grad = ctx.createLinearGradient(0, pad.t, 0, H - pad.b);
+        grad.addColorStop(0, "rgba(56,232,255,.28)");
+        grad.addColorStop(1, "rgba(56,232,255,0)");
+        ctx.fillStyle = grad;
+        ctx.fill();
       }
+      const last = s.data[s.data.length - 1];
+      ctx.beginPath();
+      ctx.arc(X(s.data.length - 1), Y(last), 3, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
     });
-
-    const dot = svg.querySelector("circle");
-    if (dot && series.length && series[0].data.length) {
-      dot.setAttribute("cx", X(series[0].data.length - 1));
-      dot.setAttribute("cy", Y(series[0].data[series[0].data.length - 1]));
-      dot.style.display = "";
-    } else if (dot) dot.style.display = "none";
   }
 
   function redrawCharts() {
-    drawChart("#lossChart", [{ id: "lossPath", areaId: "lossArea", data: S.series.loss }]);
-    drawChart("#speedChart", [{ id: "speedPath", data: S.series.speed }]);
+    drawChart("#lossChart", [{ data: S.series.loss, areaId: "loss", color: "#38e8ff" }]);
+    drawChart("#speedChart", [{ data: S.series.speed, color: "#8b5cf6" }]);
     drawChart("#ramChart", [
-      { id: "ramPath", data: S.series.ram },
-      { id: "diskPath", data: S.series.disk },
+      { data: S.series.ram, color: "#3ddc97" },
+      { data: S.series.disk, color: "#ff9f43", dash: [5, 4] },
     ]);
   }
 
@@ -1657,7 +1707,6 @@
       "wave_importance", "wave_bin_spread", "ff_subchunks", "ff_skipped", "ff_tokens"]) {
       if (ev[k] != null) m[k] = ev[k];
     }
-    if (ev.curiosity) renderCuriosity(ev.curiosity);
     if (ev.scout) { m.scout = ev.scout; S.scout = ev.scout; }
     m.status = "training";
     const scopeSteps = m.scope_steps || (m.scope_steps = {});
@@ -1669,6 +1718,26 @@
     const prog = computeProgress(ev);
     m.progress = prog.progress;
     m.eta_sec = prog.eta;
+    S.pendingStep = ev;
+    if (!S.stepRaf) S.stepRaf = requestAnimationFrame(paintStep);
+  }
+
+  // Low-end devices get a single 4 FPS paint no matter how fast SSE ticks.
+  function paintStep(ts) {
+    const now = Number(ts) || performance.now();
+    if (now - (S.lastStepPaint || 0) < 250) {
+      S.stepRaf = requestAnimationFrame(paintStep);
+      return;
+    }
+    S.stepRaf = 0;
+    S.lastStepPaint = now;
+    const ev = S.pendingStep;
+    S.pendingStep = null;
+    if (!ev || !S.selected) return;
+    const m = S.selected;
+    const step = Number(ev.step) || 0;
+    const tokens = Number(ev.tokens) || Number(m.tokens_trained) || 0;
+    const prog = { progress: Number(m.progress) || 0, eta: m.eta_sec };
 
     updateProgressUI(prog.progress, step, tokens, prog.eta, "training");
     renderStatusStrip(m);
@@ -1677,6 +1746,7 @@
     renderSummary(m);
     renderReadiness(m);
     updateSidebarLive();
+    if (ev.curiosity) renderCuriosity(ev.curiosity);
 
     $("#mLoss").textContent = (Number(ev.loss) || 0).toFixed(4);
     $("#mPpl").textContent = `perplexity ${(Number(ev.ppl) || 0).toFixed(1)}`;
@@ -1720,6 +1790,7 @@
       $("#wsStatus").textContent = statusText(S.selected.status);
       $("#wsStatus").className = "status-badge " + statusClass(S.selected.status);
       appendLog(ok ? `done · ${fmtNum(ev.steps)} steps · ${fmtTime(ev.elapsed)}` : paused ? `paused at step ${fmtNum(ev.steps)}` : `stopped at step ${fmtNum(ev.steps)}`, ok ? "ok" : "warn");
+      renderTrain(S.selected, false);
     }
     toast(ok ? `Training finished in ${fmtTime(ev.elapsed)}` : paused ? "Training paused" : "Training stopped", ok ? "ok" : "");
     refreshModels();
@@ -1761,6 +1832,17 @@
         if (S.selected && ev.id === S.selected.id) { S.selected.status = "training"; renderAll(false); }
         refreshModels(false);
         break;
+      case "resumed":
+        if (S.selected && ev.id === S.selected.id) { S.selected.status = "training"; renderTrain(S.selected, false); }
+        refreshModels(false);
+        break;
+      case "status":
+        if (S.selected && ev.id === S.selected.id && ev.status) {
+          S.selected.status = ev.status;
+          renderTrain(S.selected, false);
+        }
+        refreshModels(false);
+        break;
       case "run_finished":
         refreshModels();
         break;
@@ -1781,6 +1863,7 @@
           S.selected.status = ev.status;
           $("#wsStatus").textContent = statusText(ev.status);
           $("#wsStatus").className = "status-badge " + statusClass(ev.status);
+          renderTrain(S.selected, false);
         }
         break;
       case "hardware":

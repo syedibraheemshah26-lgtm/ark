@@ -211,9 +211,13 @@ def train_tokenizer(text: str, target_vocab: int = 512):
     if target <= 256 or len(text) < 512:
         ct = CharTokenizer.train(text)
         return ct if ct is not None else ByteTokenizer()
-    # Do not spend more merges than the corpus can support.
+    # Do not spend more merges than the corpus can support.  Keep the default
+    # merge budget modest so first-run model creation stays instant on phones;
+    # experts can raise it with ARKFORGE_TOKENIZER_MERGES.
     budget = 256 + max(0, len(text) // 24)
-    vocab = max(257, min(target, budget, 4096))
+    merge_cap = int(os.environ.get("ARKFORGE_TOKENIZER_MERGES", "320") or 320)
+    merge_cap = max(257, min(4096, merge_cap))
+    vocab = max(257, min(target, budget, merge_cap))
     return BPETokenizer.train(text, vocab)
 
 

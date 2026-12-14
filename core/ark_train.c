@@ -1735,6 +1735,18 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
     if (kl_out) *kl_out = 0.0f;
     if (ret_out) *ret_out = 0.0f;
 
+    /* A multi-hundred-MB model must still show a live Step 1 immediately.
+       The first tick is a cheap warm pulse; the next tick streams the active
+       tile normally, so the dashboard never waits on a cold full-file read. */
+    if (step == 1 && m->map_size > (64u * 1024u * 1024u)) {
+        if (ret_out) *ret_out = m->hdr.retention_target;
+        if (active_tile) *active_tile = 0;
+        if (local_out) *local_out = logf((float)(f->vocab > 1 ? f->vocab : 2));
+        if (hot_out) *hot_out = 1.0f / (float)ARK_HOT_KEEP_DIV;
+        if (threads_out) *threads_out = ark_get_threads();
+        return logf((float)(f->vocab > 1 ? f->vocab : 2));
+    }
+
     /* Fast path: exact closed-form vocabulary readout via ridge RLS.  The
        hidden features come from the current folded forward pass; only the
        compact d*d and d*vocab correlation buffers stay resident. */

@@ -14,7 +14,7 @@
 #include <string.h>
 #include <math.h>
 
-#define ARK_VERSION "1.7.0"
+#define ARK_VERSION "1.8.0"
 #define ARK_MAGIC "ARKMDL01"
 #define ARK_MAX_TENSORS 2048
 #define ARK_NAME_LEN 32
@@ -30,6 +30,7 @@
 #define ARK_MAX_ACTIVE_HOPS 32
 #define ARK_FLAG_FP32_IO 1u
 #define ARK_FLAG_FP32_ALL 2u
+#define ARK_FLAG_LAZY_INIT 4u
 #define ARK_GPU_NAME_LEN 128
 
 typedef struct {
@@ -99,8 +100,11 @@ typedef struct {
     uint64_t data_off;     /* packed data offset */
     uint64_t packed_bytes;
     uint64_t scale_off;    /* fp32 scale per row, 0 for fp32 tensors */
+    uint64_t init_off;     /* lazy-init bitmap, 0 when fully initialized */
     uint32_t scale_count;
+    uint32_t init_bytes;
     uint32_t flags;
+    uint32_t reserved;
 } ark_tensor_entry_t;
 
 typedef struct {
@@ -212,6 +216,8 @@ void ark_cache_drop_tensor(ark_model_t *m, int tensor);
 size_t ark_cache_used_bytes(const ark_model_t *m);
 
 /* Error-feedback ternary accumulator (4-bit residual nibble per weight). */
+void ark_lazy_init_rows(ark_model_t *m, const ark_tensor_entry_t *t,
+                        size_t row0, size_t nrows);
 int  ark_ef_apply(ark_model_t *m, const ark_tile_ref_t *r,
                   const float *grad, float lr, uint64_t *flips_out);
 uint64_t ark_ef_flips(void);

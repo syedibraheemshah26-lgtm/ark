@@ -247,6 +247,7 @@ float ark_row_scale(const ark_model_t *m, const ark_tensor_entry_t *t, size_t ro
 void ark_unpack_tile(const ark_model_t *m, const ark_tensor_entry_t *t,
                      size_t row0, size_t nrows, int8_t *out)
 {
+    ark_lazy_init_rows((ark_model_t *)(uintptr_t)m, t, row0, nrows);
     size_t cols = t->row_len;
     size_t stride = ark_row_stride((int)t->quant, cols);
     const uint8_t *base = m->map + t->data_off + row0 * stride;
@@ -403,6 +404,7 @@ int ark_capture_ready(const ark_model_t *m)
 void ark_embed_row(const ark_model_t *m, const ark_tensor_entry_t *t,
                    size_t row, float *out)
 {
+    ark_lazy_init_rows((ark_model_t *)(uintptr_t)m, t, row, 1);
     size_t cols = t->row_len;
     size_t stride = ark_row_stride((int)t->quant, cols);
     const uint8_t *p = m->map + t->data_off + row * stride;

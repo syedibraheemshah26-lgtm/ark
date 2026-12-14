@@ -344,6 +344,7 @@ int ark_ef_apply(ark_model_t *m, const ark_tile_ref_t *r,
         ark_cache_drop_tensor(m, r->tensor);
         return 0;
     }
+    ark_lazy_init_rows(m, t, r->row_start, r->row_count);
     ark_ef_entry_t *e = ef_entry(m, r, cols);
     if (!e) return -1;
     size_t stride = ark_row_stride((int)t->quant, cols);
@@ -696,6 +697,40 @@ static void fill_quant_block(uint8_t *buf, size_t nrows, size_t cols, int quant,
     }
 }
 
+static uint64_t lazy_row_seed(const ark_tensor_entry_t *t, size_t row,
+                               uint64_t base)
+{
+    uint64_t h = 1469598103934665603ULL ^ base;
+    for (const char *p = t->name; *p; ++p) {
+        h ^= (uint64_t)(unsigned char)*p;
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)row * 0x9E3779B97F4A7C15ULL;
+    return ark_splitmix64(h);
+}
+
+/* Fast creation leaves bulk quantized rows sparse.  The first tile/row that
+   touches a row fills only that row and records it in a compact bitmap. */
+void ark_lazy_init_rows(ark_model_t *m, const ark_tensor_entry_t *t,
+                        size_t row0, size_t nrows)
+{
+    if (!m || !t || !m->map || !(m->hdr.flags & ARK_FLAG_LAZY_INIT)) return;
+    if (!t->init_off || t->quant == ARK_Q_FP32 || t->row_len == 0) return;
+    if (row0 >= t->dims[0]) return;
+    if (row0 + nrows > t->dims[0]) nrows = t->dims[0] - row0;
+    size_t stride = ark_row_stride((int)t->quant, t->row_len);
+    uint8_t *bitmap = m->map + t->init_off;
+    for (size_t r = row0; r < row0 + nrows; ++r) {
+        size_t byte = r >> 3;
+        uint8_t mask = (uint8_t)(1u << (r & 7u));
+        if (bitmap[byte] & mask) continue;
+        uint8_t *row = m->map + t->data_off + r * stride;
+        uint64_t rng = lazy_row_seed(t, r, m->hdr.rng_seed);
+        fill_quant_block(row, 1, t->row_len, (int)t->quant, &rng);
+        bitmap[byte] |= mask;
+    }
+}
+
 static int write_zeros(FILE *f, size_t n)
 {
     static const uint8_t zeros[64] = {0};
@@ -762,6 +797,66 @@ int ark_model_create(const char *path, ark_header_t *hdr, int verbose)
             off += (size_t)entries[i].scale_count * sizeof(float);
             off = ARK_ALIGN64(off);
         }
+    }
+
+    size_t total_bytes = off;
+    int fast_create = total_bytes > (64u * 1024u * 1024u);
+    if (fast_create) {
+        hdr->flags |= ARK_FLAG_LAZY_INIT;
+        for (int i = 0; i < n; ++i) {
+            if (entries[i].quant == ARK_Q_FP32) continue;
+            entries[i].init_bytes = (uint32_t)((entries[i].dims[0] + 7u) / 8u);
+            entries[i].init_off = off;
+            off += entries[i].init_bytes;
+            off = ARK_ALIGN64(off);
+        }
+        FILE *ff = fopen(path, "wb");
+        if (!ff) return -6;
+        if (fwrite(hdr, sizeof(*hdr), 1, ff) != 1 ||
+            fwrite(entries, sizeof(ark_tensor_entry_t), (size_t)n, ff) != (size_t)n) {
+            fclose(ff);
+            return -7;
+        }
+        /* Scales are tiny and must be exact before the first tile arrives. */
+        for (int i = 0; i < n; ++i) {
+            ark_tensor_entry_t *t = &entries[i];
+            if (t->quant == ARK_Q_FP32) {
+                size_t nf = (size_t)t->dims[0] * t->dims[1];
+                if (nf <= (8u * 1024u * 1024u) / sizeof(float)) {
+                    float *vals = (float *)malloc(nf * sizeof(float));
+                    if (!vals) { fclose(ff); return -8; }
+                    uint64_t rng = hdr->rng_seed ^ (0xD1B54A32D192ED03ULL + (uint64_t)i);
+                    init_f32_value(t->name, vals, nf, hdr->d_model, &rng);
+                    if (fseek(ff, (long)t->data_off, SEEK_SET) != 0 ||
+                        fwrite(vals, sizeof(float), nf, ff) != nf) {
+                        free(vals); fclose(ff); return -7;
+                    }
+                    free(vals);
+                }
+                continue;
+            }
+            float *scales = (float *)malloc((size_t)t->scale_count * sizeof(float));
+            if (!scales) { fclose(ff); return -8; }
+            float denom = sqrtf((float)(t->row_len ? t->row_len : 1u));
+            for (uint32_t r = 0; r < t->scale_count; ++r)
+                scales[r] = (t->quant == ARK_Q_INT4) ? (1.0f / (denom * 3.0f)) : (0.8f / denom);
+            if (fseek(ff, (long)t->scale_off, SEEK_SET) != 0 ||
+                fwrite(scales, sizeof(float), t->scale_count, ff) != t->scale_count) {
+                free(scales); fclose(ff); return -7;
+            }
+            free(scales);
+        }
+        if (off > 0) {
+            if (fseek(ff, (long)(off - 1u), SEEK_SET) != 0 || fputc(0, ff) == EOF) {
+                fclose(ff);
+                return -7;
+            }
+        }
+        fclose(ff);
+        if (verbose)
+            printf("{\"event\":\"create_progress\",\"index\":%d,\"total\":%d,"
+                   "\"done\":true,\"lazy\":true}\n", n, n);
+        return 0;
     }
 
     FILE *f = fopen(path, "wb");
@@ -928,6 +1023,7 @@ int ark_tile_shift(ark_model_t *m, const ark_tile_ref_t *r, int mult,
 {
     if (!m || !r) return -1;
     ark_tensor_entry_t *t = &m->tensors[r->tensor];
+    ark_lazy_init_rows(m, t, r->row_start, r->row_count);
     size_t cols = ark_tensor_cols(t);
     size_t stride = ark_row_stride((int)t->quant, cols);
     uint64_t tid = tile_id_of(r);
@@ -965,6 +1061,7 @@ int ark_tile_finish(ark_model_t *m, const ark_tile_ref_t *r, float lr,
 {
     if (!m || !r) return -1;
     ark_tensor_entry_t *t = &m->tensors[r->tensor];
+    ark_lazy_init_rows(m, t, r->row_start, r->row_count);
     size_t cols = ark_tensor_cols(t);
     size_t stride = ark_row_stride((int)t->quant, cols);
     uint64_t tid = tile_id_of(r);

@@ -187,14 +187,17 @@
             <span class="hint" id="hwLiveLabel">live</span>
           </div>
           <label class="online-check"><input type="checkbox" id="safeModeToggle" checked> Default Safe Mode (~150 MB RAM)</label>
-          <label class="online-check"><input type="checkbox" id="waveToggle" checked> Default Wave-Jolt Frequency (4 Hz / 250ms)</label>
-          <div class="hw-row">
-            <div><label for="waveHz">Wave-Jolt frequency <output id="waveHzOut">4 Hz / 250ms</output></label>
-              <input type="range" id="waveHz" min="1" max="20" step="1" value="4">
+          <label class="online-check"><input type="checkbox" id="waveToggle" checked> Brain Sync Pulse: Auto (coordinates all layers)</label>
+          <details class="advanced-box compact-advanced">
+            <summary>Expert pulse timing <span>Auto is recommended</span></summary>
+            <div class="hw-row">
+              <div><label for="waveHz">Sync pulses per second <output id="waveHzOut">Auto · 4/sec</output></label>
+                <input type="range" id="waveHz" min="1" max="20" step="1" value="4">
+              </div>
+              <div class="hw-value"><span>Global pulse</span><b id="waveValue">—</b></div>
             </div>
-            <div class="hw-value"><span>Global pulse</span><b id="waveValue">—</b></div>
-          </div>
-          <p class="tiny-note" id="waveHint">Task C fires a global error pulse backward across the 1D resonant tile chain. Error-feedback ternary nibbles absorb fine updates between bit flips.</p>
+            <p class="tiny-note" id="waveHint">A gentle global pulse keeps every folded layer coordinated. Auto is best on phones and low-end laptops.</p>
+          </details>
           <div class="hw-row">
             <div><label for="ramPercent">Dynamic RAM cache <output id="ramPercentOut">50%</output></label>
               <input type="range" id="ramPercent" min="5" max="100" step="5" value="50">
@@ -231,21 +234,31 @@
               </select>
             </label>
             <label id="lossTargetWrap" hidden>Target loss<input id="targetLoss" type="number" value="1.8" min="0.1" step="0.1"></label>
-            <label>Start loops<input id="startLoops" type="number" value="1" min="1" step="1"></label>
-            <label>Context<input id="trainCtx" type="number" value="256" min="16" step="16"></label>
           </div>
+          <details class="advanced-box" id="advancedTuning">
+            <summary>Advanced / Expert Tuning <span>Auto-managed for your device</span></summary>
+            <div class="advanced-grid">
+              <label>Thinking passes <small>Auto: deeper for larger brains</small>
+                <input id="startLoops" type="number" value="1" min="1" step="1" placeholder="Auto">
+              </label>
+              <label>Reading window <small>Auto: tuned to available RAM</small>
+                <input id="trainCtx" type="number" value="256" min="16" step="16" placeholder="Auto">
+              </label>
+            </div>
+            <p class="tiny-note">Leave these on Auto unless you are an expert. ArkForge already picks a safe depth and context for your phone or laptop.</p>
+          </details>
 
           <div class="horizon-box">
-            <label class="online-check"><input type="checkbox" id="autoHorizon" checked> Default Frontier Horizon (Auto-Scaled)</label>
-            <div class="horizon-line"><span>Auto-Horizon</span><b id="horizonLive">—</b></div>
+            <label class="online-check"><input type="checkbox" id="autoHorizon" checked> Auto Training Length (Frontier Horizon)</label>
+            <div class="horizon-line"><span>Recommended length</span><b id="horizonLive">—</b></div>
             <div class="horizon-manual" id="manualHorizonWrap" hidden>
-              <div class="horizon-line"><span>Manual token horizon</span><b id="manualHorizonOut">1.0B Tokens</b></div>
+              <div class="horizon-line"><span>Custom training length</span><b id="manualHorizonOut">1.0B Tokens</b></div>
               <input type="range" id="manualHorizonSlider" min="0" max="1000" step="1" value="333" disabled>
               <label class="horizon-input">Exact budget
                 <input id="manualHorizonInput" type="text" value="1B" spellcheck="false" autocomplete="off" disabled>
               </label>
             </div>
-            <p class="tiny-note" id="horizonHint">Frontier-matched tokens scale from 500M at 1M params to 15T at 10B+ params.</p>
+            <p class="tiny-note" id="horizonHint">ArkForge picks a longer training plan for bigger brains automatically. Open Advanced if you want to set it yourself.</p>
           </div>
 
           <div class="hero-progress">
@@ -326,7 +339,7 @@
 
         <aside class="card xray-card">
           <div class="card-head"><h3>Ark X-Ray</h3><span class="hint">write-time routing</span></div>
-          <p class="tiny-note">Cyan = kept in the exact KV cache. Orange = folded into the fixed-size recurrent state. Mixed = retained in some layer-groups.</p>
+          <p class="tiny-note">Cyan = kept in exact memory. Orange = folded into compact memory. Mixed = some layers kept it.</p>
           <div class="legend">
             <span><i class="swatch cyan"></i> r<sub>t</sub> = 1 · KV</span>
             <span><i class="swatch orange"></i> r<sub>t</sub> = 0 · state</span>
@@ -334,10 +347,10 @@
           </div>
           <div class="xray-prompt" id="xrayPrompt"><span class="muted">No prompt yet.</span></div>
           <div class="xray-stats">
-            <div><label>Retained</label><b id="xRetained">—</b></div>
-            <div><label>Folded</label><b id="xFolded">—</b></div>
-            <div><label>Loops</label><b id="xLoops">—</b></div>
-            <div><label>Active hops</label><b id="xHops">—</b></div>
+            <div><label>Kept exact</label><b id="xRetained">—</b></div>
+            <div><label>Folded compact</label><b id="xFolded">—</b></div>
+            <div><label>Thinking passes</label><b id="xLoops">—</b></div>
+            <div><label>Active depth</label><b id="xHops">—</b></div>
             <div><label>Engine RAM</label><b id="xRam">—</b></div>
           </div>
           <div class="xray-note" id="xrayNote"></div>
@@ -358,41 +371,23 @@
           <div class="metric"><label>Loss</label><b id="mLoss">—</b><span id="mPpl">perplexity —</span></div>
           <div class="metric"><label>Throughput</label><b id="mTok">—</b><span id="mSteps">— steps/s</span></div>
           <div class="metric"><label>Engine RAM</label><b id="mRam">—</b><span id="mDisk">disk —</span><span id="mCpu">cpu —</span></div>
-          <div class="metric"><label>Retention</label><b id="mRet">—</b><span id="mLambda">λ budget —</span></div>
-          <div class="metric"><label>Wave-Jolt</label><b id="mWave">—</b><span id="mFlips">flips —</span></div>
+          <div class="metric"><label>Exact memory</label><b id="mRet">—</b><span id="mLambda">λ budget —</span></div>
+          <div class="metric"><label>Brain sync</label><b id="mWave">—</b><span id="mFlips">flips —</span></div>
         </div>
 
         <div class="chart-card">
           <div class="chart-head"><span>Loss &amp; perplexity</span><span class="mono" id="lossLast">—</span></div>
-          <svg id="lossChart" viewBox="0 0 620 190" preserveAspectRatio="none">
-            <defs>
-              <linearGradient id="lossGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#38e8ff" stop-opacity=".35"/>
-                <stop offset="100%" stop-color="#38e8ff" stop-opacity="0"/>
-              </linearGradient>
-            </defs>
-            <g class="chart-grid"></g>
-            <path id="lossArea" fill="url(#lossGrad)"></path>
-            <path id="lossPath" fill="none" stroke="#38e8ff" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"></path>
-            <circle id="lossDot" r="4" fill="#38e8ff"></circle>
-          </svg>
+          <canvas id="lossChart" width="620" height="190" aria-label="Loss and perplexity chart"></canvas>
         </div>
 
         <div class="chart-row">
           <div class="chart-card small">
             <div class="chart-head"><span>Speed</span><span class="mono" id="speedLast">—</span></div>
-            <svg id="speedChart" viewBox="0 0 300 130" preserveAspectRatio="none">
-              <g class="chart-grid"></g>
-              <path id="speedPath" fill="none" stroke="#8b5cf6" stroke-width="2.2"></path>
-            </svg>
+            <canvas id="speedChart" width="300" height="130" aria-label="Speed chart"></canvas>
           </div>
           <div class="chart-card small">
             <div class="chart-head"><span>RAM / disk</span><span class="mono" id="ramLast">—</span></div>
-            <svg id="ramChart" viewBox="0 0 300 130" preserveAspectRatio="none">
-              <g class="chart-grid"></g>
-              <path id="ramPath" fill="none" stroke="#3ddc97" stroke-width="2.2"></path>
-              <path id="diskPath" fill="none" stroke="#ff9f43" stroke-width="2.2" stroke-dasharray="5 4"></path>
-            </svg>
+            <canvas id="ramChart" width="300" height="130" aria-label="RAM and disk chart"></canvas>
           </div>
         </div>
 
@@ -402,19 +397,19 @@
               <circle cx="60" cy="60" r="48" class="gauge-bg"></circle>
               <circle cx="60" cy="60" r="48" class="gauge-fg" id="retGauge"></circle>
             </svg>
-            <div class="gauge-label"><b id="gaugeVal">10%</b><span>KV kept</span></div>
+            <div class="gauge-label"><b id="gaugeVal">10%</b><span>Kept exact</span></div>
           </div>
           <div class="ark-facts">
-            <div><label>Recurrent compression</label><b id="compression">1 : 9</b></div>
-            <div><label>Unfolded depth</label>
+            <div><label>Memory saved</label><b id="compression">1 : 9</b></div>
+            <div><label>Thinking depth</label>
               <div class="ladder" id="telemetryLadder">
                 <span data-k="1">1×</span><span data-k="2">2×</span><span data-k="4">4×</span><span data-k="8">8×</span><span data-k="16">16×</span><span data-k="32">32×</span><span data-k="64">64×</span><span data-k="256">256×</span><span data-k="1024">1K×</span><span data-k="4096">4K×</span>
               </div>
             </div>
-            <div><label>Active loop hops</label><b id="hopsVal">—</b></div>
-            <div><label>Hot neurons / analytic tile</label><b id="tileVal">—</b></div>
-            <div><label>Compute threads</label><b id="threadsVal">—</b></div>
-            <div><label>Context window</label><b id="ctxVal">—</b></div>
+            <div><label>Active depth</label><b id="hopsVal">—</b></div>
+            <div><label>Active memory tile</label><b id="tileVal">—</b></div>
+            <div><label>CPU threads</label><b id="threadsVal">—</b></div>
+            <div><label>Reading window</label><b id="ctxVal">—</b></div>
           </div>
         </div>
 
@@ -464,6 +459,17 @@
       </div>
       <input type="range" id="newDiskSlider" min="0" max="1000" value="1000" step="1">
       <div class="fidelity-row"><div class="fidelity-track"><i id="newFidelityBar"></i></div><span id="newFidelityLabel">100% Full Capacity</span></div>
+    </div>
+
+    <div class="modal-hw-card">
+      <div class="card-head compact"><div><span class="kicker">DEVICE BUDGET</span><h3>Keep this device comfortable</h3></div></div>
+      <label class="online-check"><input type="checkbox" id="newSafeMode" checked> Default Safe Mode (~150 MB RAM)</label>
+      <div class="grid-2 compact-grid">
+        <label class="field">RAM cache %<input id="newRamPercent" type="number" value="50" min="5" max="100" step="5"></label>
+        <label class="field">Graphics<select id="newGpuToggle"><option value="off">CPU only (safest)</option><option value="on">Use graphics card if available</option></select></label>
+      </div>
+      <label class="field">GPU VRAM %<input id="newVramPercent" type="number" value="60" min="10" max="90" step="5"></label>
+      <p class="tiny-note">Safe Mode caps live RAM near 150 MB. Uncheck it only if you have spare memory.</p>
     </div>
 
     <div class="preview-card" id="previewCard">
@@ -521,10 +527,13 @@
       </select>
     </label>
     <label class="field" id="newLossWrap" hidden>Target loss<input id="newTargetLoss" type="number" value="1.8" min="0.1" step="0.1"></label>
-    <div class="grid-2 compact-grid">
-      <label class="field">Compute threads<input id="newThreads" type="number" value="4" min="1" step="1"></label>
-      <label class="field">Active loop hops<input id="newHops" type="number" value="16" min="1" max="32" step="1"></label>
-    </div>
+    <details class="advanced-box modal-advanced">
+      <summary>Advanced / Expert Tuning <span>Auto-managed</span></summary>
+      <div class="grid-2 compact-grid">
+        <label class="field">Compute threads <small>Auto uses your CPU safely</small><input id="newThreads" type="number" value="" min="1" step="1" placeholder="Auto"></label>
+        <label class="field">Active loop hops <small>Auto chooses depth</small><input id="newHops" type="number" value="" min="1" max="32" step="1" placeholder="Auto"></label>
+      </div>
+    </details>
 
     <button class="btn primary big create-btn" id="createBtn" type="button">
       <span class="btn-label">Create &amp; Start Training</span>
