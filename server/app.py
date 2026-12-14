@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
+import hashlib
 import json
 import math
 import os
@@ -33,7 +35,7 @@ import datasets as ds  # noqa: E402
 import sizing  # noqa: E402
 import tokenizer as tokmod  # noqa: E402
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 CORE = ROOT / "bin" / "arkforge-core"
 WEB = ROOT / "web"
 DEFAULT_HOME = Path(os.environ.get("ARKFORGE_HOME", str(Path.home() / ".arkforge")))
@@ -41,7 +43,9 @@ HOME = DEFAULT_HOME
 MODELS = HOME / "models"
 SCOPE_CACHE = HOME / "scope_cache"
 REGISTRY = HOME / "registry.json"
+HARDWARE_CFG = HOME / "hardware.cfg"
 _STATE = {"registry": None}
+_GPU_CACHE = {"at": 0.0, "info": None}
 STARTER = ROOT / "data" / "starter_corpus.txt"
 CPU_MAX = max(1, os.cpu_count() or 1)
 DEFAULT_THREADS = max(1, min(4, CPU_MAX // 2 or 1))
@@ -88,12 +92,15 @@ def log(msg: str) -> None:
 
 
 def configure(home: Path) -> None:
-    global HOME, MODELS, SCOPE_CACHE, REGISTRY
+    global HOME, MODELS, SCOPE_CACHE, REGISTRY, HARDWARE_CFG
     HOME = Path(home).expanduser().resolve()
     MODELS = HOME / "models"
     SCOPE_CACHE = HOME / "scope_cache"
     REGISTRY = HOME / "registry.json"
+    HARDWARE_CFG = HOME / "hardware.cfg"
     _STATE["registry"] = None
+    _GPU_CACHE["at"] = 0.0
+    _GPU_CACHE["info"] = None
     MODELS.mkdir(parents=True, exist_ok=True)
     SCOPE_CACHE.mkdir(parents=True, exist_ok=True)
     ds.configure(HOME)
@@ -182,6 +189,60 @@ def resolve_save_dir(raw) -> Path:
     return p
 
 
+def model_files_size(directory: Path) -> tuple[int, list[dict]]:
+    files: list[dict] = []
+    total = 0
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        total += size
+        files.append({"path": str(path.relative_to(directory)),
+                      "bytes": int(size)})
+    return int(total), files
+
+
+def resolve_move_destination(raw, model_id: str) -> Path:
+    if raw is None or not str(raw).strip():
+        raise ValueError("destination folder required")
+    dest = Path(str(raw)).expanduser()
+    if not dest.is_absolute():
+        dest = Path.cwd() / dest
+    dest = dest.resolve()
+    if dest.exists() and not dest.is_dir():
+        raise ValueError("destination is a file, not a folder")
+    if dest.exists():
+        try:
+            nonempty = any(dest.iterdir())
+        except OSError:
+            nonempty = True
+        target = dest / model_id if nonempty else dest
+    else:
+        target = dest
+    return target.resolve()
+
+
+def _free_space_for(target: Path) -> int:
+    probe = target
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return int(shutil.disk_usage(probe).free)
+    except Exception:
+        return 0
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def folder_info(raw=None, pick: bool = False) -> dict:
     if pick:
         picked = native_folder_picker()
@@ -240,6 +301,351 @@ def native_folder_picker() -> str | None:
     except Exception:
         return None
     return None
+
+
+def _kv_read(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return out
+
+
+def _kv_write(path: Path, values: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        for k, v in values.items():
+            f.write(f"{k}={v}\n")
+    os.replace(tmp, path)
+
+
+def hardware_state() -> dict:
+    raw = _kv_read(HARDWARE_CFG)
+    def num(key, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(float(raw.get(key, default)))))
+        except Exception:
+            return default
+    def flag(key, default=False):
+        val = raw.get(key)
+        if val is None:
+            return default
+        return str(val).strip().lower() in ("1", "true", "yes", "on")
+    return {
+        "safe_mode": flag("safe_mode", True),
+        "ram_percent": num("ram_percent", 50, 5, 100),
+        "vram_percent": num("vram_percent", 60, 10, 90),
+        "gpu_enabled": flag("gpu_enabled", False),
+    }
+
+
+def _memory_info() -> tuple[int, int]:
+    """Return (total_mb, available_mb), cross-platform and Android-safe."""
+    try:
+        if sys.platform.startswith("linux") or "com.termux" in os.environ.get("PREFIX", ""):
+            total = avail = 0
+            with open("/proc/meminfo", "r", encoding="ascii", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        total = int(line.split()[1]) // 1024
+                    elif line.startswith("MemAvailable:"):
+                        avail = int(line.split()[1]) // 1024
+            if total:
+                return total, avail or max(0, total // 4)
+        if sys.platform == "darwin":
+            total = 0
+            try:
+                total = int(subprocess.check_output(
+                    ["sysctl", "-n", "hw.memsize"], text=True, timeout=2
+                ).strip()) // (1024 * 1024)
+            except Exception:
+                pass
+            free_pages = inactive = speculative = 0
+            try:
+                out = subprocess.check_output(["vm_stat"], text=True, timeout=2)
+                page = 4096
+                for line in out.splitlines():
+                    if "page size of" in line:
+                        page = int(re.search(r"(\d+)", line).group(1))
+                    elif line.startswith("Pages free:"):
+                        free_pages = int(re.search(r"(\d+)", line).group(1))
+                    elif line.startswith("Pages inactive:"):
+                        inactive = int(re.search(r"(\d+)", line).group(1))
+                    elif line.startswith("Pages speculative:"):
+                        speculative = int(re.search(r"(\d+)", line).group(1))
+                avail = (free_pages + inactive + speculative) * page // (1024 * 1024)
+            except Exception:
+                avail = 0
+            if total:
+                return total, avail or max(0, total // 4)
+        if sys.platform.startswith("win"):
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return (int(status.ullTotalPhys // (1024 * 1024)),
+                        int(status.ullAvailPhys // (1024 * 1024)))
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _gpu_candidates() -> list[dict]:
+    found: list[dict] = []
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free",
+             "--format=csv,noheader,nounits"],
+            text=True, timeout=3, stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.rsplit(",", 2)]
+            if len(parts) != 3:
+                continue
+            try:
+                total, free = int(float(parts[1])), int(float(parts[2]))
+            except ValueError:
+                total = free = 0
+            found.append({"name": parts[0], "backend": "cuda",
+                          "vram_total_mb": total, "vram_free_mb": free,
+                          "reason": "NVIDIA runtime detected"})
+            break
+    except Exception:
+        pass
+    if found:
+        return found
+    try:
+        out = subprocess.check_output(
+            ["rocm-smi", "--showproductname", "--showmeminfo", "vram"],
+            text=True, timeout=3, stderr=subprocess.DEVNULL,
+        )
+        name = ""
+        total = free = 0
+        for line in out.splitlines():
+            low = line.lower()
+            if "card series" in low or "card model" in low:
+                name = line.split(":", 1)[-1].strip() or "AMD GPU"
+            elif "total memory" in low:
+                m = re.search(r"(\d+)", line)
+                if m:
+                    total = int(m.group(1)) // (1024 * 1024)
+            elif "used memory" in low:
+                m = re.search(r"(\d+)", line)
+                if m:
+                    used = int(m.group(1)) // (1024 * 1024)
+                    free = max(0, total - used)
+        if name or total:
+            found.append({"name": name or "AMD GPU", "backend": "rocm",
+                          "vram_total_mb": total, "vram_free_mb": free or total,
+                          "reason": "ROCm runtime detected"})
+            return found
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["clinfo"], text=True, timeout=3,
+                                      stderr=subprocess.DEVNULL)
+        name = ""
+        total = 0
+        for line in out.splitlines():
+            if "Device Name" in line and not name:
+                name = line.split("Device Name", 1)[-1].strip(" :")
+            elif "Global memory size" in line:
+                m = re.search(r"(\d+)", line)
+                if m:
+                    total = int(m.group(1)) // (1024 * 1024)
+        if name:
+            found.append({"name": name, "backend": "opencl",
+                          "vram_total_mb": total, "vram_free_mb": total,
+                          "reason": "OpenCL runtime detected"})
+            return found
+    except Exception:
+        pass
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(
+                ["system_profiler", "SPDisplaysDataType"], text=True, timeout=4
+            )
+            name = ""
+            total = 0
+            for line in out.splitlines():
+                if "Chipset Model" in line:
+                    name = line.split(":", 1)[-1].strip()
+                elif "VRAM (Total)" in line:
+                    m = re.search(r"(\d+)", line)
+                    if m:
+                        total = int(m.group(1))
+                elif "VRAM (Dynamic" in line:
+                    m = re.search(r"(\d+)", line)
+                    if m and not total:
+                        total = int(m.group(1))
+            if name:
+                found.append({"name": name, "backend": "metal",
+                              "vram_total_mb": total, "vram_free_mb": total,
+                              "reason": "Metal display device detected"})
+                return found
+        if sys.platform.startswith("win"):
+            out = subprocess.check_output(
+                ["wmic", "path", "win32_VideoController", "get",
+                 "name,AdapterRAM", "/format:csv"],
+                text=True, timeout=4, stderr=subprocess.DEVNULL,
+            )
+            for line in out.splitlines()[1:]:
+                cols = line.split(",")
+                if len(cols) >= 3 and cols[1].strip():
+                    total = int(float(cols[2] or 0)) // (1024 * 1024)
+                    found.append({"name": cols[1].strip(), "backend": "dx",
+                                  "vram_total_mb": total, "vram_free_mb": total,
+                                  "reason": "Windows display adapter detected"})
+                    return found
+    except Exception:
+        pass
+    return found
+
+
+def detect_gpu() -> dict:
+    now = time.time()
+    cached = _GPU_CACHE.get("info")
+    if cached is not None and now - float(_GPU_CACHE.get("at") or 0) < 8.0:
+        return dict(cached)
+    found = _gpu_candidates()
+    if found:
+        info = {"gpu_detected": True, **found[0]}
+    else:
+        info = {"gpu_detected": False, "name": "", "backend": "cpu",
+                "vram_total_mb": 0, "vram_free_mb": 0,
+                "reason": "No compatible GPU detected"}
+    _GPU_CACHE["at"] = now
+    _GPU_CACHE["info"] = dict(info)
+    return info
+
+
+def hardware_info() -> dict:
+    state = hardware_state()
+    total_mb, avail_mb = _memory_info()
+    safe_max = max(150, int(avail_mb) - 750) if avail_mb else 150
+    gpu = detect_gpu()
+    gpu_enabled = bool(state["gpu_enabled"] and gpu.get("gpu_detected"))
+    ram_base = int(total_mb) if total_mb else int(safe_max)
+    target_ram = 150 if state["safe_mode"] else max(
+        150, int(round(ram_base * state["ram_percent"] / 100.0)))
+    target_ram = min(target_ram, int(safe_max))
+    target_cache = max(0, target_ram - 80)
+    vram_budget = 0
+    if gpu_enabled:
+        vram_free = int(gpu.get("vram_free_mb") or gpu.get("vram_total_mb") or 0)
+        vram_budget = int(round(vram_free * state["vram_percent"] / 100.0))
+    return {
+        "total_ram_mb": int(total_mb),
+        "available_free_ram_mb": int(avail_mb),
+        "safe_max_ram_mb": int(safe_max),
+        "safe_mode": bool(state["safe_mode"]),
+        "ram_percent": int(state["ram_percent"]),
+        "target_ram_mb": int(target_ram),
+        "target_cache_mb": int(target_cache),
+        "gpu_detected": bool(gpu.get("gpu_detected")),
+        "gpu_name": gpu.get("name") or "",
+        "gpu_backend": gpu.get("backend") or "cpu",
+        "vram_total_mb": int(gpu.get("vram_total_mb") or 0),
+        "vram_free_mb": int(gpu.get("vram_free_mb") or 0),
+        "gpu_enabled": bool(gpu_enabled),
+        "vram_percent": int(state["vram_percent"]),
+        "vram_budget_mb": int(vram_budget),
+        "reason": gpu.get("reason") or "No compatible GPU detected",
+        "cache_policy": "pinned_unpacked_hot_tiles",
+        "cache_mb": int(target_cache),
+        "ram_budget_mb": int(target_ram),
+        "vram_mb": int(vram_budget),
+        "system_ram_mb": int(total_mb),
+        "free_ram_mb": int(avail_mb),
+        "gpu_available": bool(gpu.get("gpu_detected")),
+    }
+
+
+def update_hardware(payload: dict) -> dict:
+    state = hardware_state()
+    gpu = detect_gpu()
+    if "safe_mode" in payload:
+        state["safe_mode"] = bool(payload.get("safe_mode"))
+    if payload.get("ram_percent") is not None:
+        try:
+            state["ram_percent"] = max(5, min(100, int(payload.get("ram_percent"))))
+        except Exception:
+            pass
+    if payload.get("vram_percent") is not None:
+        try:
+            state["vram_percent"] = max(10, min(90, int(payload.get("vram_percent"))))
+        except Exception:
+            pass
+    if payload.get("gpu_enabled") is not None:
+        state["gpu_enabled"] = bool(payload.get("gpu_enabled")) and bool(gpu.get("gpu_detected"))
+    if not gpu.get("gpu_detected"):
+        state["gpu_enabled"] = False
+    base = {
+        "safe_mode": 1 if state["safe_mode"] else 0,
+        "ram_percent": state["ram_percent"],
+        "vram_percent": state["vram_percent"],
+        "gpu_enabled": 1 if state["gpu_enabled"] else 0,
+    }
+    _kv_write(HARDWARE_CFG, base)
+    info = hardware_info()
+    _kv_write(HARDWARE_CFG, {
+        **base,
+        "target_ram_mb": info["target_ram_mb"],
+        "cache_mb": info["target_cache_mb"],
+        "vram_budget_mb": info["vram_budget_mb"],
+    })
+    return info
+
+
+def ensure_hardware_cfg() -> dict:
+    if not HARDWARE_CFG.exists():
+        return update_hardware({})
+    return hardware_info()
+
+
+def readiness_for(steps) -> dict:
+    n = max(0, int(steps or 0))
+    if n < 25:
+        return {"level": "baby", "steps": n,
+                "label": "Untrained / Baby Stage",
+                "hint": "Expect random characters until ~25+ steps. Run 25 quick warmup steps first for a better first chat.",
+                "next_threshold": 25, "progress": n / 25.0,
+                "ready": False, "steps_to_next": 25 - n}
+    if n < 250:
+        return {"level": "early", "steps": n,
+                "label": "Early Babble",
+                "hint": "Learning spelling and word rhythm. Keep training for clearer structure.",
+                "next_threshold": 250, "progress": (n - 25) / 225.0,
+                "ready": False, "steps_to_next": 250 - n}
+    if n < 2000:
+        return {"level": "forming", "steps": n,
+                "label": "Forming Patterns",
+                "hint": "Learning scope syntax and formatting. Test prompts close to the training data.",
+                "next_threshold": 2000, "progress": (n - 250) / 1750.0,
+                "ready": False, "steps_to_next": 2000 - n}
+    return {"level": "coherent", "steps": n,
+            "label": "Coherent Specialist",
+            "hint": "Ready for real prompts in its trained scopes.",
+            "next_threshold": None, "progress": 1.0,
+            "ready": True, "steps_to_next": 0}
 
 
 def starter_text() -> str:
@@ -547,6 +953,8 @@ class Manager:
         self.runs: dict[str, Run] = {}
         self.lock = threading.Lock()
         self.create_lock = threading.Lock()
+        self.chat_lock = threading.Lock()
+        self.move_lock = threading.Lock()
         self._mark_orphans()
 
     def _mark_orphans(self) -> None:
@@ -576,6 +984,14 @@ class Manager:
                 continue
             seen.add(mid)
             meta["dir"] = str(d)
+            try:
+                total_bytes, _ = model_files_size(d)
+                meta["total_bytes"] = int(total_bytes)
+                meta["total_size_label"] = sizing.fmt_bytes(total_bytes)
+            except Exception:
+                meta["total_bytes"] = int(meta.get("disk_bytes") or 0)
+                meta["total_size_label"] = sizing.fmt_bytes(meta.get("total_bytes") or 0)
+            meta["readiness"] = readiness_for(meta.get("steps"))
             with self.lock:
                 run = self.runs.get(mid)
             if run and run.proc.poll() is None:
@@ -597,6 +1013,14 @@ class Manager:
         if not meta:
             return None
         meta["dir"] = str(d)
+        try:
+            total_bytes, _ = model_files_size(d)
+            meta["total_bytes"] = int(total_bytes)
+            meta["total_size_label"] = sizing.fmt_bytes(total_bytes)
+        except Exception:
+            meta["total_bytes"] = int(meta.get("disk_bytes") or 0)
+            meta["total_size_label"] = sizing.fmt_bytes(meta.get("total_bytes") or 0)
+        meta["readiness"] = readiness_for(meta.get("steps"))
         with self.lock:
             run = self.runs.get(model_id)
         if run and run.proc.poll() is None:
@@ -937,6 +1361,7 @@ class Manager:
                 threads_cfg.write_text(str(threads), encoding="utf-8")
             except OSError:
                 pass
+            hw = ensure_hardware_cfg()
             cmd = [
                 str(CORE), "train",
                 "--model", str(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")),
@@ -954,7 +1379,11 @@ class Manager:
                 "--hops", str(hops),
                 "--pause-flag", str(model_dir(model_id, meta) / "pause.flag"),
                 "--stop-flag", str(model_dir(model_id, meta) / "stop.flag"),
+                "--cache-mb", str(int(hw.get("target_cache_mb") or 0)),
+                "--cache-cfg", str(HARDWARE_CFG),
             ]
+            if hw.get("gpu_detected") and hw.get("gpu_enabled"):
+                cmd += ["--gpu", "1", "--vram-mb", str(int(hw.get("vram_budget_mb") or 0))]
             if not curriculum:
                 cmd.append("--no-curriculum")
             if target_loss:
@@ -971,6 +1400,13 @@ class Manager:
             meta["active_hops"] = hops
             meta["start_loss"] = meta.get("loss")
             meta["progress_mode"] = mode
+            meta["hardware"] = hw
+            meta["resume_config"] = {
+                "mode": mode, "ctx": ctx, "loops": loops, "batch": batch,
+                "lr": lr, "stage_steps": stage_steps, "curriculum": curriculum,
+                "threads": threads, "hops": hops,
+                "target_loss": target_loss, "steps": steps,
+            }
             meta["eta_sec"] = None
             if mode == "continuous":
                 meta["progress"] = 0.0
@@ -990,6 +1426,21 @@ class Manager:
             "id": model_id, "status": "training", "pid": proc.pid,
             "target_steps": target_steps, "mode": mode, "steps": steps,
         }
+
+    def quick_warmup(self, model_id: str) -> dict:
+        meta = self.get_model(model_id)
+        if not meta:
+            raise ValueError("model not found")
+        with self.lock:
+            run = self.runs.get(model_id)
+        if run and run.proc.poll() is None:
+            raise ValueError("model is already training")
+        done = int(meta.get("steps") or 0)
+        return self.start_training(model_id, {
+            "mode": "custom", "steps": 25,
+            "target_steps": done + 25,
+            "loops": 1,
+        })
 
     def pause(self, model_id: str) -> dict:
         meta = self.get_model(model_id)
@@ -1277,66 +1728,225 @@ class Manager:
         BUS.publish({"event": "model_deleted", "id": model_id})
         return {"id": model_id, "deleted": True}
 
+    def preview_move(self, model_id: str, payload: dict) -> dict:
+        meta = self.get_model(model_id)
+        if not meta:
+            raise ValueError("model not found")
+        source = model_dir(model_id, meta)
+        target = resolve_move_destination(
+            payload.get("destination") or payload.get("dest") or
+            payload.get("folder") or payload.get("new_path") or
+            payload.get("target") or payload.get("target_dir"),
+            model_id,
+        )
+        if target == source:
+            raise ValueError("destination is the current model folder")
+        try:
+            target.relative_to(source)
+            raise ValueError("destination cannot be inside the current model folder")
+        except ValueError as exc:
+            if str(exc).startswith("destination cannot"):
+                raise
+        if target.exists() and any(target.iterdir()):
+            raise ValueError("destination model folder already exists and is not empty")
+        size, files = model_files_size(source)
+        free = _free_space_for(target)
+        ok = free >= size
+        return {
+            "id": model_id,
+            "name": meta.get("name") or model_id,
+            "source": str(source),
+            "destination": str(target),
+            "size_bytes": int(size),
+            "size_label": sizing.fmt_bytes(size),
+            "files": files,
+            "file_count": len(files),
+            "free_bytes": int(free),
+            "free_space": int(free),
+            "available_bytes": int(free),
+            "free_label": sizing.fmt_bytes(free),
+            "total_size": int(size),
+            "ok": bool(ok),
+            "message": (f"Moving '{meta.get('name') or model_id}' requires "
+                        f"{sizing.fmt_bytes(size)} • destination has "
+                        f"{sizing.fmt_bytes(free)} free.") if ok else
+                       (f"Not enough space: moving requires {sizing.fmt_bytes(size)} "
+                        f"but destination has only {sizing.fmt_bytes(free)} free."),
+        }
+
+    def move_model(self, model_id: str, payload: dict) -> dict:
+        with self.move_lock:
+            preview = self.preview_move(model_id, payload)
+            if not preview.get("ok"):
+                raise ValueError(preview.get("message") or "not enough destination space")
+            meta = self.get_model(model_id)
+            if not meta:
+                raise ValueError("model not found")
+            source = model_dir(model_id, meta)
+            target = Path(preview["destination"])
+            was_training = False
+            resume_payload: dict = {}
+            try:
+                live = self._live_run(model_id)
+            except ValueError:
+                live = None
+            if live is not None and live.proc.poll() is None:
+                was_training = True
+                resume_payload = dict(meta.get("resume_config") or {})
+                if not resume_payload:
+                    resume_payload = {"mode": meta.get("training_mode") or "continuous"}
+                self.pause(model_id)
+                deadline = time.time() + 30.0
+                while live.proc.poll() is None and time.time() < deadline:
+                    time.sleep(0.05)
+                if live.proc.poll() is None:
+                    raise RuntimeError("training did not pause for the move")
+                meta = self.get_model(model_id) or meta
+            created_target = not target.exists()
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                copied: list[tuple[Path, Path]] = []
+                for item in preview.get("files") or []:
+                    rel = item.get("path")
+                    if not rel:
+                        continue
+                    src_file = source / rel
+                    dst_file = target / rel
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, dst_file)
+                    if src_file.stat().st_size != dst_file.stat().st_size:
+                        raise RuntimeError(f"size verification failed for {rel}")
+                    if _sha256_file(src_file) != _sha256_file(dst_file):
+                        raise RuntimeError(f"checksum verification failed for {rel}")
+                    copied.append((src_file, dst_file))
+                meta["dir"] = str(target)
+                meta["moved_from"] = str(source)
+                meta["moved_at"] = time.time()
+                meta["move_bytes"] = int(preview["size_bytes"])
+                atomic_json(target / "meta.json", meta)
+                register_model(model_id, target)
+                shutil.rmtree(source)
+            except Exception:
+                if created_target:
+                    shutil.rmtree(target, ignore_errors=True)
+                raise
+            resumed = False
+            if was_training and resume_payload:
+                try:
+                    self.resume(model_id, resume_payload)
+                    resumed = True
+                except Exception:
+                    log(traceback.format_exc())
+            BUS.publish({"event": "model_updated", "model": meta,
+                         "moved_to": str(target)})
+            return {"model": meta, "preview": preview, "moved_from": str(source),
+                    "old_path": str(source), "moved_to": str(target),
+                    "new_path": str(target), "new_dir": str(target),
+                    "bytes": int(preview["size_bytes"]),
+                    "size_bytes": int(preview["size_bytes"]),
+                    "resumed": resumed, "paused_for_move": was_training}
+
     def chat(self, payload: dict) -> dict:
         model_id = payload.get("id") or payload.get("model_id")
         if not model_id:
             raise ValueError("model id required")
-        meta = self.get_model(model_id)
-        if not meta:
-            raise ValueError("model not found")
-        tok = load_tokenizer_for(meta)
-        prompt = str(payload.get("prompt") or "").strip()
-        if not prompt:
-            prompt = "The"
-        ids = tok.encode(prompt)
-        if not ids:
-            ids = [32]
-        ids = ids[-512:]
-        max_new = max(1, min(512, int(payload.get("max_tokens") or 48)))
-        temp = max(0.05, min(2.0, float(payload.get("temperature") or 0.8)))
-        top_k = max(1, min(tok.vocab_size, int(payload.get("top_k") or 40)))
-        hops = max(1, min(sizing.MAX_ACTIVE_HOPS, int(payload.get("hops") or meta.get("active_hops") or sizing.DEFAULT_HOPS)))
-        cmd = [
-            str(CORE), "generate",
-            "--model", str(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")),
-            "--prompt-tokens", ",".join(str(i) for i in ids),
-            "--max-tokens", str(max_new),
-            "--temp", str(temp),
-            "--top-k", str(top_k),
-            "--hops", str(hops),
-            "--seed", str(int(time.time() * 1000) % 2147483647),
-            "--trace",
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-        events = parse_event_lines(proc.stdout)
-        ev = next((e for e in reversed(events) if e.get("event") == "generated"), None)
-        if not ev:
-            err = next((e for e in events if e.get("event") == "error"), None)
-            raise RuntimeError((err or {}).get("message") or "generation failed")
-        out_tokens = [int(t) for t in ev.get("tokens", [])]
-        trace = ev.get("trace") or []
-        text = tok.decode(out_tokens)
-        pieces = [tok.token_text(i) for i in ids]
-        kept = sum(int(t.get("retained", 0)) for t in trace)
-        total = sum(int(t.get("total", 0)) for t in trace) or 1
-        return {
-            "id": model_id,
-            "prompt": prompt,
-            "prompt_tokens": ids,
-            "prompt_pieces": pieces,
-            "trace": trace,
-            "tokens": out_tokens,
-            "text": text,
-            "retention": kept / total,
-            "loops": ev.get("loops", meta.get("cur_loops", 1)),
-            "active_hops": ev.get("hops", hops),
-            "ram_mb": ev.get("ram_mb", 0),
-            "status": meta.get("status"),
-        }
+        with self.chat_lock:
+            meta = self.get_model(model_id)
+            if not meta:
+                raise ValueError("model not found")
+            was_training = False
+            resumed = False
+            resume_payload: dict = {}
+            try:
+                live = self._live_run(model_id)
+            except ValueError:
+                live = None
+            if live is not None and live.proc.poll() is None:
+                was_training = True
+                resume_payload = dict(meta.get("resume_config") or {})
+                if not resume_payload:
+                    resume_payload = {"mode": meta.get("training_mode") or "continuous"}
+                self.pause(model_id)
+                deadline = time.time() + 30.0
+                while live.proc.poll() is None and time.time() < deadline:
+                    time.sleep(0.05)
+                if live.proc.poll() is None:
+                    raise RuntimeError("training did not pause for chat; try again in a moment")
+                meta = self.get_model(model_id) or meta
 
-
-MANAGER: Manager
-
+            tok = load_tokenizer_for(meta)
+            prompt = str(payload.get("prompt") or "").strip()
+            if not prompt:
+                prompt = "The"
+            try:
+                ctx_window = int(payload.get("context_window") or payload.get("max_context")
+                                 or payload.get("ctx_tokens") or payload.get("ctx") or 4096)
+            except Exception:
+                ctx_window = 4096
+            ctx_window = max(1024, min(65536, ctx_window))
+            ids = tok.encode(prompt)
+            if not ids:
+                ids = [32]
+            ids = ids[-ctx_window:]
+            max_new = max(1, min(512, int(payload.get("max_tokens") or 48)))
+            temp = max(0.05, min(2.0, float(payload.get("temperature") or 0.8)))
+            top_k = max(1, min(tok.vocab_size, int(payload.get("top_k") or 40)))
+            hops = max(1, min(sizing.MAX_ACTIVE_HOPS, int(payload.get("hops") or meta.get("active_hops") or sizing.DEFAULT_HOPS)))
+            cmd = [
+                str(CORE), "generate",
+                "--model", str(model_dir(model_id, meta) / meta.get("model_file", "model.arkmodel")),
+                "--prompt-tokens", ",".join(str(i) for i in ids),
+                "--max-tokens", str(max_new),
+                "--temp", str(temp),
+                "--top-k", str(top_k),
+                "--hops", str(hops),
+                "--ctx", str(ctx_window),
+                "--seed", str(int(time.time() * 1000) % 2147483647),
+                "--trace",
+            ]
+            result: dict = {}
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+                events = parse_event_lines(proc.stdout)
+                ev = next((e for e in reversed(events) if e.get("event") == "generated"), None)
+                if not ev:
+                    err = next((e for e in events if e.get("event") == "error"), None)
+                    raise RuntimeError((err or {}).get("message") or "generation failed")
+                out_tokens = [int(t) for t in ev.get("tokens", [])]
+                trace = ev.get("trace") or []
+                text = tok.decode(out_tokens)
+                pieces = [tok.token_text(i) for i in ids]
+                kept = sum(int(t.get("retained", 0)) for t in trace)
+                total = sum(int(t.get("total", 0)) for t in trace) or 1
+                result = {
+                    "id": model_id,
+                    "prompt": prompt,
+                    "prompt_tokens": ids,
+                    "prompt_pieces": pieces,
+                    "trace": trace,
+                    "tokens": out_tokens,
+                    "text": text,
+                    "retention": kept / total,
+                    "loops": ev.get("loops", meta.get("cur_loops", 1)),
+                    "active_hops": ev.get("hops", hops),
+                    "ram_mb": ev.get("ram_mb", 0),
+                    "status": meta.get("status"),
+                    "context_window": ctx_window,
+                    "readiness": readiness_for(meta.get("steps")),
+                    "paused_for_chat": was_training,
+                    "paused_training": was_training,
+                    "ctx": ctx_window,
+                    "resumed": False,
+                }
+            finally:
+                if was_training and resume_payload:
+                    try:
+                        self.resume(model_id, resume_payload)
+                        resumed = True
+                    except Exception:
+                        log(traceback.format_exc())
+            result["resumed"] = resumed
+            return result
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ArkForge/" + VERSION
@@ -1437,6 +2047,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._static("app.js", "application/javascript; charset=utf-8")
             elif path == "/favicon.ico":
                 self._send(204, b"", "image/x-icon")
+            elif path == "/api/hardware":
+                self.send_json(hardware_info())
             elif path == "/api/health":
                 self.send_json({
                     "ok": True, "version": VERSION, "core": str(CORE),
@@ -1582,7 +2194,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         payload = self.read_json()
         try:
-            if path == "/api/models/create":
+            if path == "/api/hardware":
+                info = update_hardware(payload)
+                BUS.publish({"event": "hardware", "hardware": info})
+                self.send_json(info)
+            elif path == "/api/models/create":
                 meta = MANAGER.create_model(payload)
                 self.send_json(meta)
             elif path == "/api/estimate":
@@ -1613,6 +2229,14 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/threads":
                 model_id = payload.get("id") or payload.get("model_id")
                 self.send_json(MANAGER.set_threads(model_id, payload))
+            elif path == "/api/train/warmup" or (path.startswith("/api/models/") and path.endswith("/warmup")):
+                model_id = payload.get("id") or payload.get("model_id")
+                if not model_id and path.startswith("/api/models/"):
+                    model_id = urllib.parse.unquote(path.split("/")[3])
+                if not model_id:
+                    self.error_json(400, "model id required")
+                    return
+                self.send_json(MANAGER.quick_warmup(model_id))
             elif path == "/api/train/start":
                 model_id = payload.get("id") or payload.get("model_id")
                 if not model_id:
@@ -1630,6 +2254,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(MANAGER.resume(model_id, payload))
                 else:
                     self.send_json(MANAGER.stop(model_id))
+            elif path.startswith("/api/models/") and path.endswith("/move/preview"):
+                model_id = urllib.parse.unquote(path.split("/")[3])
+                self.send_json(MANAGER.preview_move(model_id, payload))
+            elif path.startswith("/api/models/") and path.endswith("/move"):
+                model_id = urllib.parse.unquote(path.split("/")[3])
+                self.send_json(MANAGER.move_model(model_id, payload))
             elif path.startswith("/api/models/"):
                 parts = path.split("/")
                 if len(parts) == 5 and parts[1] == "api" and parts[2] == "models":

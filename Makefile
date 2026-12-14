@@ -1,7 +1,11 @@
 CC ?= cc
 CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Wpedantic -Wno-unknown-pragmas -fno-math-errno
 LDFLAGS ?= -lm
-CORE_SRC = core/ark_math.c core/ark_stream.c core/ark_train.c core/main.c
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Linux)
+LDFLAGS += -ldl
+endif
+CORE_SRC = core/ark_math.c core/ark_stream.c core/ark_train.c core/ark_gpu.c core/main.c
 CORE_HDR = core/ark_core.h
 
 # Probe optional OpenMP and AVX2 so the same Makefile also works on ARM/Termux.

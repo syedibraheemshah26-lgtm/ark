@@ -55,6 +55,25 @@ static int read_threads_cfg(const char *path, int fallback)
     return n;
 }
 
+static int read_cache_cfg(const char *path, int fallback)
+{
+    if (!path || !*path) return fallback;
+    FILE *f = fopen(path, "r");
+    if (!f) return fallback;
+    char line[256];
+    int value = fallback;
+    while (fgets(line, sizeof(line), f)) {
+        char *hit = strstr(line, "cache_mb");
+        if (!hit) continue;
+        char *sep = strpbrk(hit, "=:");
+        if (!sep) continue;
+        value = atoi(sep + 1);
+        break;
+    }
+    fclose(f);
+    return value < 0 ? 0 : value;
+}
+
 static uint64_t physical_params(const ark_model_t *m)
 {
     uint64_t n = 0;
@@ -328,8 +347,12 @@ int ark_cmd_train(int argc, char **argv)
     const char *pause_flag = opt(argc, argv, "--pause-flag", NULL);
     const char *stop_flag = opt(argc, argv, "--stop-flag", NULL);
     const char *threads_cfg = opt(argc, argv, "--threads-cfg", NULL);
+    const char *cache_cfg = opt(argc, argv, "--cache-cfg", NULL);
     int threads = atoi(opt(argc, argv, "--threads", "0"));
     int hops = atoi(opt(argc, argv, "--hops", "0"));
+    int cache_mb = atoi(opt(argc, argv, "--cache-mb", "0"));
+    int gpu_enabled = atoi(opt(argc, argv, "--gpu", "0"));
+    int vram_mb = atoi(opt(argc, argv, "--vram-mb", "0"));
     float target_loss = (float)atof(opt(argc, argv, "--target-loss", "0"));
 
     ark_model_t m;
@@ -367,6 +390,10 @@ int ark_cmd_train(int argc, char **argv)
     if (threads <= 0) threads = read_threads_cfg(threads_cfg, ark_default_threads());
     ark_set_threads(threads);
     threads = ark_get_threads();
+    if (cache_mb <= 0 && cache_cfg) cache_mb = read_cache_cfg(cache_cfg, 0);
+    if (cache_mb < 0) cache_mb = 0;
+    ark_cache_set_budget(&m, (size_t)cache_mb * 1024u * 1024u);
+    ark_gpu_init(gpu_enabled, vram_mb);
 
     int max_ctx = (int)m.hdr.max_seq;
     if (max_ctx < T) max_ctx = T;
@@ -381,7 +408,7 @@ int ark_cmd_train(int argc, char **argv)
     hops = fwd->active_hops;
 
     ark_tile_list_t tiles;
-    if (ark_tiles_build(&m, ARK_TILE_BYTES, &tiles) != 0) {
+    if (ark_tiles_build(&m, m.tile_bytes, &tiles) != 0) {
         printf("{\"event\":\"error\",\"message\":\"tile build failed\"}\n");
         ark_fwd_free(fwd);
         free(tok);
@@ -421,10 +448,13 @@ int ark_cmd_train(int argc, char **argv)
            ",\"start_step\":%" PRIu64 ",\"batch\":%d,\"ctx\":%d,\"loops\":%d"
            ",\"lr\":%.6f,\"ram_mb\":%.1f,\"tiles\":%zu"
            ",\"physical_params\":%" PRIu64 ",\"threads\":%d,\"hops\":%d"
-           ",\"tile_mezo\":1,\"mezo_k\":%d,\"tile_refresh\":%d,\"hot_keep\":%.2f}\n",
+           ",\"tile_mezo\":1,\"mezo_k\":%d,\"tile_refresh\":%d,\"hot_keep\":%.2f"
+           ",\"cache_mb\":%d,\"tile_mb\":%.1f,\"gpu\":%d,\"gpu_backend\":\"%s\"}\n",
            model_path, steps, base_steps, B, T, loops, (double)lr, ark_rss_mb(),
            tiles.n, physical_params(&m), threads, hops, ARK_MEZO_K,
-           ARK_TILE_REFRESH, 1.0 / (double)ARK_HOT_KEEP_DIV);
+           ARK_TILE_REFRESH, 1.0 / (double)ARK_HOT_KEEP_DIV,
+           cache_mb, (double)m.tile_bytes / (1024.0 * 1024.0),
+           ark_gpu_active(), ark_gpu_backend());
     fflush(stdout);
 
     for (uint64_t step = 1; step <= steps; ++step) {
@@ -437,6 +467,16 @@ int ark_cmd_train(int argc, char **argv)
             if (nt != threads) {
                 ark_set_threads(nt);
                 threads = ark_get_threads();
+            }
+        }
+        if (cache_cfg && *cache_cfg) {
+            int nc = read_cache_cfg(cache_cfg, cache_mb);
+            if (nc != cache_mb) {
+                cache_mb = nc;
+                ark_cache_set_budget(&m, (size_t)cache_mb * 1024u * 1024u);
+                printf("{\"event\":\"cache\",\"cache_mb\":%d,\"tile_mb\":%.1f}\n",
+                       cache_mb, (double)m.tile_bytes / (1024.0 * 1024.0));
+                fflush(stdout);
             }
         }
 
@@ -498,12 +538,17 @@ int ark_cmd_train(int argc, char **argv)
                ",\"ctx\":%d,\"ram_mb\":%.1f,\"tok_s\":%.1f,\"steps_s\":%.2f"
                ",\"disk_mb_s\":%.1f,\"lambda\":%.4f,\"tokens\":%" PRIu64
                ",\"elapsed\":%.2f,\"tile\":%d,\"local_loss\":%.6f"
-               ",\"hot_pct\":%.4f,\"threads\":%d,\"hops\":%d}\n",
+               ",\"hot_pct\":%.4f,\"threads\":%d,\"hops\":%d"
+               ",\"cache_mb\":%d,\"cache_used_mb\":%.1f,\"cache_hits\":%llu"
+               ",\"cache_misses\":%llu,\"gpu\":%d}\n",
                gstep, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
                (double)kl, (double)ret, loops, T, ark_rss_mb(), tok_s, steps_s,
                disk_mbs, (double)m.hdr.budget_lambda, tokens_seen,
                now - t0, active_tile, (double)local_loss, (double)hot_pct,
-               used_threads, fwd->active_hops);
+               used_threads, fwd->active_hops,
+               cache_mb, (double)ark_cache_used_bytes(&m) / (1024.0 * 1024.0),
+               (unsigned long long)m.cache.hits,
+               (unsigned long long)m.cache.misses, ark_gpu_active());
         fflush(stdout);
 
         if (target_loss > 0.0f && loss <= target_loss) {
@@ -528,6 +573,7 @@ int ark_cmd_train(int argc, char **argv)
     ark_fwd_free(fwd);
     free(tok);
     ark_model_close(&m);
+    ark_gpu_shutdown();
     return 0;
 }
 
@@ -571,6 +617,8 @@ int ark_cmd_generate(int argc, char **argv)
     uint64_t seed = (uint64_t)strtoull(opt(argc, argv, "--seed", "0"), NULL, 10);
     int want_trace = has_flag(argc, argv, "--trace");
     int hops = atoi(opt(argc, argv, "--hops", "0"));
+    int ctx_req = atoi(opt(argc, argv, "--ctx", "0"));
+    int cache_mb = atoi(opt(argc, argv, "--cache-mb", "0"));
 
     int32_t *prompt = NULL;
     int np = 0;
@@ -588,6 +636,9 @@ int ark_cmd_generate(int argc, char **argv)
         return 1;
     }
     int ctx = np + max_new + 4;
+    if (ctx_req > ctx) ctx = ctx_req;
+    if (ctx > 65536) ctx = 65536;
+    if (cache_mb > 0) ark_cache_set_budget(&m, (size_t)cache_mb * 1024u * 1024u);
     ark_fwd_t *fwd = ark_fwd_new(&m, ctx, 0);
     if (!fwd) {
         printf("{\"event\":\"error\",\"message\":\"forward alloc failed\"}\n");
@@ -633,7 +684,7 @@ static void usage(void)
     printf("  arkforge-core info --model FILE\n");
     printf("  arkforge-core expand --model FILE --loops N\n");
     printf("  arkforge-core train --model FILE --tokens FILE --steps N [--ctx N] [--loops N]\n");
-    printf("  arkforge-core generate --model FILE --prompt-tokens \"1,2,3\" [--max-tokens N]\n");
+    printf("  arkforge-core generate --model FILE --prompt-tokens \"1,2,3\" [--max-tokens N] [--ctx N]\n");
 }
 
 int main(int argc, char **argv)

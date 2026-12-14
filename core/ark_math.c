@@ -404,9 +404,11 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
     }
 
     size_t stride = ark_row_stride((int)t->quant, cols);
-    size_t tile_rows = ARK_TILE_BYTES / (stride ? stride : 1u);
+    size_t tile_bytes = m->tile_bytes ? m->tile_bytes : ARK_TILE_BYTES;
+    size_t tile_rows = tile_bytes / (stride ? stride : 1u);
     if (tile_rows == 0) tile_rows = 1;
     if (tile_rows > rows) tile_rows = rows;
+    int tid = (int)(t - m->tensors);
 
     size_t need = tile_rows * cols;
     if (need > m->mm_cap) {
@@ -434,6 +436,32 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
             y[r] = ark_dot_i8_f32(one, x, cols) * scale;
         }
         free(one);
+        return;
+    }
+
+    if (m->cache.budget_bytes > 0) {
+        for (size_t done = 0; done < rows; ) {
+            size_t n = (rows - done < tile_rows) ? rows - done : tile_rows;
+            const int8_t *cur = ark_cache_get(m, tid, done, n, cols);
+            int cached = cur != NULL;
+            if (!cached) {
+                unpack_rows_quant(m, t, done, n, buf[0]);
+                ark_cache_put(m, tid, done, n, cols, buf[0]);
+                cur = buf[0];
+            }
+#pragma omp parallel for schedule(static) if(n > 64)
+            for (long long rr = 0; rr < (long long)n; ++rr) {
+                const int8_t *row = cur + (size_t)rr * cols;
+                float scale = ark_row_scale(m, t, done + (size_t)rr);
+                y[done + (size_t)rr] = ark_dot_i8_f32(row, x, cols) * scale;
+            }
+            capture_matmul_rows(m, t, done, n, x, y + done);
+            if (!cached)
+                ark_madvise_drop((void *)(m->map + t->data_off + done * stride),
+                                 n * stride);
+            done += n;
+        }
+        if (local_buf) { free(buf[0]); free(buf[1]); }
         return;
     }
 
@@ -496,9 +524,11 @@ void ark_matmul_hot(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float
     }
 
     size_t stride = ark_row_stride((int)t->quant, cols);
-    size_t tile_rows = ARK_TILE_BYTES / (stride ? stride : 1u);
+    size_t tile_bytes = m->tile_bytes ? m->tile_bytes : ARK_TILE_BYTES;
+    size_t tile_rows = tile_bytes / (stride ? stride : 1u);
     if (tile_rows == 0) tile_rows = 1;
     if (tile_rows > rows) tile_rows = rows;
+    int tid = (int)(t - m->tensors);
 
     size_t need = tile_rows * cols;
     int8_t *buf = (int8_t *)malloc(need ? need : 1u);
@@ -508,16 +538,28 @@ void ark_matmul_hot(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float
     }
     for (size_t done = 0; done < rows; ) {
         size_t nr = (rows - done < tile_rows) ? rows - done : tile_rows;
-        ark_unpack_tile(m, t, done, nr, buf);
+        const int8_t *cur = NULL;
+        int cached = 0;
+        if (m->cache.budget_bytes > 0)
+            cur = ark_cache_get(m, tid, done, nr, cols);
+        if (cur) {
+            cached = 1;
+        } else {
+            ark_unpack_tile(m, t, done, nr, buf);
+            if (m->cache.budget_bytes > 0)
+                ark_cache_put(m, tid, done, nr, cols, buf);
+            cur = buf;
+        }
 #pragma omp parallel for schedule(static) if(nr > 64)
         for (long long rr = 0; rr < (long long)nr; ++rr) {
-            const int8_t *row = buf + (size_t)rr * cols;
+            const int8_t *row = cur + (size_t)rr * cols;
             float scale = ark_row_scale(m, t, done + (size_t)rr);
             y[done + (size_t)rr] = ark_dot_i8_f32_idx(row, x, idx, nidx) * scale;
         }
         capture_matmul_rows(m, t, done, nr, x, y + done);
-        ark_madvise_drop((void *)(m->map + t->data_off + done * stride),
-                         nr * stride);
+        if (!cached)
+            ark_madvise_drop((void *)(m->map + t->data_off + done * stride),
+                             nr * stride);
         done += nr;
     }
     free(buf);

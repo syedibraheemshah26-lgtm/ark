@@ -99,6 +99,8 @@ if [ -z "$CC_BIN" ]; then
 fi
 
 BASE_FLAGS="-O3 -std=c11 -Wall -Wextra -Wpedantic -Wno-unknown-pragmas -fno-math-errno"
+EXTRA_LIBS="-lm"
+case "$OS" in Linux) EXTRA_LIBS="$EXTRA_LIBS -ldl" ;; esac
 ARCH_FLAGS=""
 OMP_FLAGS=""
 
@@ -120,10 +122,10 @@ mkdir -p bin
 BUILD_OK=0
 if "$CC_BIN" $BASE_FLAGS $ARCH_FLAGS $OMP_FLAGS \
       -o bin/arkforge-core \
-      core/ark_math.c core/ark_stream.c core/ark_train.c core/main.c -lm 2>build.log; then
+      core/ark_math.c core/ark_stream.c core/ark_train.c core/ark_gpu.c core/main.c $EXTRA_LIBS 2>build.log; then
   BUILD_OK=1
 elif "$CC_BIN" $BASE_FLAGS -o bin/arkforge-core \
-      core/ark_math.c core/ark_stream.c core/ark_train.c core/main.c -lm 2>build.log; then
+      core/ark_math.c core/ark_stream.c core/ark_train.c core/ark_gpu.c core/main.c $EXTRA_LIBS 2>build.log; then
   BUILD_OK=1
   warn "fell back to portable flags (no native/OpenMP)"
 fi

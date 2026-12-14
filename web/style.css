@@ -860,3 +860,53 @@ a { color: inherit; }
 .omni-btn.active { box-shadow: 0 0 0 1px rgba(56,232,255,.45), 0 0 18px rgba(56,232,255,.15); }
 .disk-card { margin-top: 14px; }
 .disk-card input[type="range"] { width: 100%; margin-top: 4px; }
+
+/* ------------------------------------------------- hardware + storage + move */
+.storage-card, .hardware-card { margin-top: 14px; }
+.storage-facts, .hw-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: end; }
+.storage-facts { grid-template-columns: minmax(0, 1fr) auto; padding: 12px 18px 0; }
+.storage-facts div { min-width: 0; }
+.storage-facts span, .hw-value span { display: block; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; }
+.storage-facts b { display: block; margin-top: 4px; color: #dffcff; font-size: 12px; overflow-wrap: anywhere; }
+.hardware-card { padding-bottom: 16px; }
+.hardware-card .online-check { padding: 12px 18px 0; }
+.hw-row { padding: 10px 18px 0; }
+.hw-row label { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
+.hw-row input[type="range"] { width: 100%; margin-top: 7px; accent-color: var(--cyan); }
+.hw-value { text-align: right; }
+.hw-value b { display: block; margin-top: 3px; color: #dffcff; font-size: 12px; }
+.hw-gpu { margin: 14px 18px 0; padding-top: 12px; border-top: 1px solid #1b2739; }
+.hw-gpu .online-check { padding: 0; }
+.hw-gpu-name { margin-top: 4px; color: var(--muted); font-size: 10.5px; overflow-wrap: anywhere; }
+.hw-gpu .hw-row { padding-left: 0; padding-right: 0; }
+.hardware-card input[type="range"]:disabled { opacity: .35; }
+.hardware-card input[type="checkbox"]:disabled + span { opacity: .55; }
+
+.readiness {
+  margin: 10px 18px 0; padding: 11px 12px; border: 1px solid #1d2a3d;
+  border-radius: 11px; background: #080d15;
+}
+.readiness-head { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
+.readiness-badge {
+  display: inline-flex; align-items: center; min-height: 22px; padding: 0 9px;
+  border-radius: 999px; border: 1px solid rgba(56,232,255,.28);
+  background: rgba(56,232,255,.08); color: #dffcff; font-size: 10px;
+  font-weight: 700; letter-spacing: .04em;
+}
+.readiness-head b { color: var(--muted); font-size: 10px; font-weight: 600; }
+.readiness-track { height: 5px; margin-top: 9px; border-radius: 999px; background: #101b2b; overflow: hidden; }
+.readiness-track i { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, #ffb454, #38e8ff); transition: width .25s ease; }
+.readiness p { margin: 8px 0 0; color: var(--muted); font-size: 10.5px; line-height: 1.45; }
+.readiness .btn { margin-top: 9px; }
+.readiness.baby .readiness-badge { border-color: rgba(255,180,84,.35); background: rgba(255,180,84,.09); color: #ffd9a0; }
+.readiness.early .readiness-badge { border-color: rgba(255,180,84,.28); background: rgba(255,180,84,.06); }
+.readiness.coherent .readiness-badge { border-color: rgba(61,220,151,.35); background: rgba(61,220,151,.09); color: #b9ffdf; }
+
+.move-actions { display: flex; gap: 8px; margin: 4px 0 10px; }
+#movePreview .preview-facts { grid-template-columns: 1fr 1fr; }
+#movePreview .preview-facts b { overflow-wrap: anywhere; }
+#doMoveBtn:disabled { opacity: .45; cursor: not-allowed; }
+@media (max-width: 620px) {
+  .storage-facts, .hw-row { grid-template-columns: 1fr; }
+  .hw-value { text-align: left; }
+}

@@ -410,6 +410,97 @@ def main() -> int:
               f"{shrink['model']['disk_bytes']/1024/1024:.1f}→"
               f"{restored['model']['disk_bytes']/1024/1024:.1f} MB · chat OK")
 
+
+        # Hardware budgets: safe default, percentage scaling, and CPU-only fallback.
+        hw = jreq(base + "/api/hardware")
+        assert hw["safe_mode"] is True and hw["target_cache_mb"] == 70, hw
+        assert hw["available_free_ram_mb"] > 0 and hw["target_ram_mb"] <= 150, hw
+        if not hw["gpu_detected"]:
+            assert hw["gpu_enabled"] is False and hw["vram_budget_mb"] == 0, hw
+        scaled = jreq(base + "/api/hardware", "POST", {
+            "safe_mode": False, "ram_percent": 10,
+        })
+        assert scaled["safe_mode"] is False and scaled["ram_percent"] == 10, scaled
+        assert scaled["target_cache_mb"] > hw["target_cache_mb"], (scaled, hw)
+        restored_hw = jreq(base + "/api/hardware", "POST", {"safe_mode": True})
+        assert restored_hw["target_cache_mb"] == 70, restored_hw
+        print(f"✓ hardware: safe {hw['target_cache_mb']} MB → dynamic "
+              f"{scaled['target_cache_mb']} MB at 10% · CPU-only fallback clean")
+
+        # Readiness metadata is visible before and during training.
+        ready = jreq(base + f"/api/models/{tiny['id']}")
+        assert ready["readiness"]["level"] == "baby", ready
+        assert ready.get("total_bytes", 0) >= ready.get("disk_bytes", 0) > 0, ready
+        print(f"✓ readiness badge: {ready['readiness']['label']} · "
+              f"exact model size {ready['total_size_label']}")
+
+        # Live mid-training test chat: pause cooperatively, generate, resume.
+        jreq(base + "/api/train/start", "POST", {
+            "id": tiny["id"], "mode": "continuous", "steps": 5000, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02,
+        })
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            live_meta = jreq(base + f"/api/models/{tiny['id']}")
+            if int(live_meta.get("steps") or 0) >= 2:
+                break
+            time.sleep(0.1)
+        live_chat = jreq(base + "/api/chat", "POST", {
+            "id": tiny["id"], "prompt": "The lantern", "max_tokens": 6,
+            "context_window": 16384,
+        }, timeout=120)
+        assert live_chat["paused_for_chat"] is True, live_chat
+        assert live_chat["resumed"] is True, live_chat
+        assert live_chat["context_window"] == 16384, live_chat
+        assert live_chat.get("readiness", {}).get("level"), live_chat
+        jreq(base + "/api/train/stop", "POST", {"id": tiny["id"]})
+        wait_status(base, tiny["id"], {"stopped", "paused", "completed"})
+        print(f"✓ live mid-training chat: paused → generated "
+              f"{len(live_chat['tokens'])} tokens → auto-resumed · 16K context")
+
+        # Pinned-tile cache reports hits on a quantized model.
+        jreq(base + "/api/train/start", "POST", {
+            "id": mid, "mode": "continuous", "steps": 5000, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02,
+        })
+        cache_meta = {}
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            cache_meta = jreq(base + f"/api/models/{mid}")
+            ev = cache_meta.get("last_event") or {}
+            if int(ev.get("cache_hits") or 0) > 0:
+                break
+            time.sleep(0.1)
+        ev = cache_meta.get("last_event") or {}
+        assert int(ev.get("cache_hits") or 0) > 0, cache_meta
+        assert int(ev.get("cache_mb") or 0) == 70, ev
+        jreq(base + "/api/train/stop", "POST", {"id": mid})
+        wait_status(base, mid, {"stopped", "paused", "completed"})
+        print(f"✓ pinned hot-tile cache: {ev.get('cache_hits')} hits · "
+              f"{ev.get('cache_used_mb')} MB pinned · {ev.get('ram_mb')} MB engine RAM")
+
+        # Safe relocation: exact pre-flight size, checksum copy, registry update.
+        moved_dir = Path(home) / "relocated"
+        moved_dir.mkdir(parents=True, exist_ok=True)
+        preview = jreq(base + f"/api/models/{tiny['id']}/move/preview", "POST", {
+            "destination": str(moved_dir),
+        })
+        assert preview["ok"] is True and preview["size_bytes"] >= ready["disk_bytes"], preview
+        assert preview["destination"] == str(moved_dir.resolve()), preview
+        moved = jreq(base + f"/api/models/{tiny['id']}/move", "POST", {
+            "destination": str(moved_dir),
+        })
+        assert Path(moved["moved_to"]).exists(), moved
+        assert not Path(moved["moved_from"]).exists(), moved
+        moved_meta = jreq(base + f"/api/models/{tiny['id']}")
+        assert Path(moved_meta["dir"]).resolve() == moved_dir.resolve(), moved_meta
+        moved_chat = jreq(base + "/api/chat", "POST", {
+            "id": tiny["id"], "prompt": "The", "max_tokens": 4,
+        })
+        assert moved_chat.get("tokens"), moved_chat
+        print(f"✓ safe move: {preview['size_label']} exact · checksum verified · "
+              f"registry updated · chat from new drive OK")
+
         print("\nSMOKE TEST PASS")
         return 0
     except Exception as e:

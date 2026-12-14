@@ -27,7 +27,8 @@ In the dashboard:
 2. Select **training scopes**: Reasoning & Logic, Coding & Algorithms, UI/UX & Web Design, 3D Web & Shaders, Agentic Tool-Use, and General Knowledge. Each scope has a bundled offline corpus; optional **Auto-fetch fresh examples** pulls public Hugging Face rows when the network is available.
 3. Choose a **pace** — Continuous until you pause, Quick Warmup (500 steps), Skill Pass (5,000), Deep Run (25,000), or Target loss — then press **Create & Start Training**. Use **Frontier Omni-Scope** to train every bundled domain at once.
 4. Watch the shared progress bar, ETA, per-scope step counts, loss/perplexity, throughput, RAM, disk streaming, KV retention, and unfolded depth update live in **Advanced Telemetry**.
-5. Open **Chat & X-Ray** to chat with any model, even while it trains. The sidebar keeps every model one click away; the **Live Ark X-Ray** colors each prompt token as kept in the exact KV cache (`r_t = 1`) or folded into the recurrent state (`r_t = 0`).
+5. Open **Chat & X-Ray** to chat with any model, even while it trains. The readiness badge and context selector sit above the prompt; the **Live Ark X-Ray** colors each prompt token as kept in the exact KV cache (`r_t = 1`) or folded into the recurrent state (`r_t = 0`).
+6. Tune **Hardware** (Safe Mode, RAM cache percentage, GPU VRAM) and use **Move to Another Folder / Drive** for checksum-verified relocation without losing training progress.
 
 ### Android / Termux
 
@@ -108,6 +109,13 @@ You choose the **virtual parameter target**; ArkForge solves for the physical sh
 - **Save folder / drive location** lets you place models on an external drive, an SD card, or a Termux shared-storage path. Use **Browse** or a quick-folder chip. The chosen path is recorded in the local registry, so models remain discoverable after restart.
 - **Apply disk size** on an existing model calls the C repack command while training is paused. It preserves every physical weight, rewrites the header and tensor table, and can shrink or expand the file without loading the full model into RAM.
 - **Frontier Omni-Scope** selects every built-in domain at once (38 scopes), builds a balanced training corpus across reasoning, coding, design, agents, writing, science, and more, and still works offline.
+
+### Hardware budgets, live test chat, and safe model moves
+
+- **Dynamic RAM cache slider.** Safe Mode keeps the engine near 150 MB. Uncheck it and drag the percentage slider (5–100%) to let ArkForge pin unpacked hot weight tiles in spare RAM. The server writes `hardware.cfg`; the running C engine reads `cache_mb` between steps, so the budget changes without restarting training.
+- **GPU/VRAM detection.** ArkForge probes `nvidia-smi`, ROCm, OpenCL, macOS Metal, and Windows display adapters. When a runtime is found, the checkbox and VRAM percentage slider unlock; when no compatible GPU exists, the controls stay safely disabled and training remains CPU-only. The C engine uses optional `dlopen`/`LoadLibrary` runtime hooks and never hard-links CUDA or OpenCL.
+- **Live mid-training test chat.** Chat with a model while it trains. ArkForge cooperatively pauses at the next step boundary, generates from the current weights, then automatically resumes the same training session. The readiness badge explains whether the model is in Baby Stage (<25 steps), Early Babble (<250), Forming Patterns (<2,000), or a Coherent Specialist. A **25 Quick Warmup Steps** button gets a new model out of random-character territory. The chat context selector offers 4K, 16K, and 64K token windows.
+- **Safe model relocation.** **Move to Another Folder / Drive** computes the exact total size of every file in the model folder, checks destination free space before touching anything, pauses training, streams files with SHA-256 verification, updates the local registry, removes the old copy, and resumes training from the new drive. A move is blocked when the destination does not have enough space.
 
 ### Breakthrough: O(1) virtual scaling
 
@@ -212,8 +220,9 @@ ark/
 ├── core/
 │   ├── ark_core.h          # format, ping-pong buffer, Ark state structs
 │   ├── ark_math.c          # packed ternary/int4 matmul, kernels, RNG, sampling
-│   ├── ark_stream.c        # mmap model I/O, tile streamer, MeZO tile updates
+│   ├── ark_stream.c        # mmap model I/O, tile streamer, pinned-tile cache
 │   ├── ark_train.c         # Ark forward, router KL, MeZO, generation
+│   ├── ark_gpu.c           # optional dlopen/LoadLibrary GPU runtime probe
 │   └── main.c              # CLI + JSONL IPC bridge
 ├── server/
 │   ├── app.py              # stdlib HTTP + SSE server and process manager

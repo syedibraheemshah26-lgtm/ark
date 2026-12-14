@@ -32,6 +32,8 @@
     newFolder: null,
     estimate: null,
     health: null,
+    hardware: null,
+    movePreview: null,
     lastStep: 0,
     startLoss: null,
   };
@@ -293,6 +295,8 @@
     $("#exportBtn").href = `/api/models/${encodeURIComponent(m.id)}/download`;
     renderSummary(m);
     renderTrain(m, full);
+    renderStorage(m);
+    renderReadiness(m);
     renderChatMeta(m);
     renderTelemetryMeta(m);
   }
@@ -677,6 +681,69 @@
       : "Shrinking folds adjacent physical blocks and keeps per-loop Rank-4 adapters; expanding unrolls them again. Weights stay safe and live RAM stays under 150 MB.";
   }
 
+  function renderStorage(m) {
+    if (!m) return;
+    $("#storePath").textContent = m.dir || "—";
+    $("#storeSize").textContent = m.total_size_label || fmtBytes(m.total_bytes || m.disk_bytes || 0);
+    $("#moveModelBtn").disabled = false;
+  }
+
+  function renderReadiness(m) {
+    if (!m) return;
+    const steps = Number(m.steps || 0);
+    let r = m.readiness;
+    if (r && Number(r.steps) !== steps) r = null;
+    if (!r) {
+      if (steps < 25) r = { level: "baby", label: "Untrained / Baby Stage", hint: "Expect random characters until ~25+ steps.", progress: steps / 25 };
+      else if (steps < 250) r = { level: "early", label: "Early Babble", hint: "Learning spelling and word rhythm.", progress: (steps - 25) / 225 };
+      else if (steps < 2000) r = { level: "forming", label: "Forming Patterns", hint: "Learning scope syntax and formatting.", progress: (steps - 250) / 1750 };
+      else r = { level: "coherent", label: "Coherent Specialist", hint: "Ready for real prompts in its trained scopes.", progress: 1 };
+    }
+    const box = $("#chatReadiness");
+    if (!box) return;
+    box.className = "readiness " + (r.level || "");
+    $("#readinessLabel").textContent = r.label || "—";
+    $("#readinessSteps").textContent = `${fmtNum(steps)} steps`;
+    $("#readinessHint").textContent = r.hint || "";
+    $("#readinessBar").style.width = `${clamp(Number(r.progress) || 0, 0, 1) * 100}%`;
+    const canWarm = steps < 25 && m.status !== "training" && m.status !== "pausing";
+    $("#warmupBtn").hidden = !canWarm;
+    $("#warmupBtn").disabled = !canWarm;
+  }
+
+  function renderHardware(h) {
+    if (!h) return;
+    S.hardware = h;
+    const safe = $("#safeModeToggle");
+    safe.checked = !!h.safe_mode;
+    $("#ramPercent").value = h.ram_percent ?? 50;
+    $("#ramPercentOut").textContent = `${h.ram_percent ?? 50}%`;
+    $("#ramPercent").disabled = !!h.safe_mode;
+    $("#ramCacheValue").textContent = `${h.target_cache_mb ?? 0} MB`;
+    $("#ramHint").textContent = h.safe_mode
+      ? `Safe mode locks the engine near ~150 MB. Free RAM now: ${h.available_free_ram_mb || 0} MB.`
+      : `Pinning up to ${h.target_cache_mb || 0} MB of hot tiles from ${h.safe_max_ram_mb || 0} MB safe free RAM.`;
+    const gpu = $("#gpuToggle");
+    gpu.disabled = !h.gpu_detected;
+    gpu.checked = !!h.gpu_enabled;
+    $("#gpuName").textContent = h.gpu_detected
+      ? `${h.gpu_name || "GPU"} · ${h.vram_total_mb || 0} MB VRAM · ${h.reason || ""}`
+      : (h.reason || "Disabled: No compatible GPU detected");
+    $("#vramPercent").value = h.vram_percent ?? 60;
+    $("#vramPercentOut").textContent = `${h.vram_percent ?? 60}%`;
+    $("#vramPercent").disabled = !h.gpu_enabled;
+    $("#vramValue").textContent = h.gpu_enabled ? `${h.vram_budget_mb || 0} MB` : "—";
+    $("#hwLiveLabel").textContent = `${h.available_free_ram_mb || 0} MB free`;
+  }
+
+  async function saveHardware(patch) {
+    try {
+      const h = await api("/api/hardware", { method: "POST", body: JSON.stringify(patch) });
+      renderHardware(h);
+      toast(h.gpu_detected ? "Hardware budget updated" : "Hardware budget updated · CPU-only", "ok");
+    } catch (e) { toast(e.message, "error"); }
+  }
+
   function renderStatusStrip(m) {
     const scopes = (m.scopes || []).map(scopeLabel).join(" + ") || "none";
     const ram = m.last_ram_mb ? `${Number(m.last_ram_mb).toFixed(1)} MB` : (m.ram_estimate_mb ? `~${m.ram_estimate_mb} MB` : "—");
@@ -1058,6 +1125,7 @@
   // ---------------------------------------------------------------- chat
   function renderChatMeta(m) {
     $("#sendBtn").disabled = !m;
+    renderReadiness(m);
   }
 
   function renderChat(res) {
@@ -1139,10 +1207,15 @@
           max_tokens: +$("#chatMax").value,
           temperature: +$("#chatTemp").value,
           top_k: +$("#chatTopK").value,
+          context_window: +$("#chatCtx").value || 4096,
         }),
       });
       S.lastChat = res;
       renderChat(res);
+      if (res.paused_for_chat) {
+        toast(res.resumed ? "Training paused for chat · auto-resumed" : "Training paused for chat", res.resumed ? "ok" : "error");
+      }
+      if (res.readiness) { S.selected.readiness = res.readiness; renderReadiness(S.selected); }
     } catch (e) {
       $("#response").innerHTML = `<div class="response-empty">${esc(e.message)}</div>`;
       toast(e.message, "error");
@@ -1156,6 +1229,94 @@
   $("#chatTopK").addEventListener("input", () => { $("#chatTopKOut").textContent = $("#chatTopK").value; });
   $$(".examples .chip").forEach((b) => b.addEventListener("click", () => { $("#chatPrompt").value = b.dataset.example; $("#chatPrompt").focus(); }));
   $("#xrayToggle").addEventListener("change", () => { if (S.lastChat) renderChat(S.lastChat); else renderXray(null); });
+
+  async function quickWarmup() {
+    if (!S.selected) return;
+    const btn = $("#warmupBtn");
+    btn.disabled = true;
+    try {
+      await api("/api/train/warmup", { method: "POST", body: JSON.stringify({ id: S.selected.id }) });
+      toast("25 warmup steps started — chat again when it finishes", "ok");
+      await refreshModels(false);
+    } catch (e) { toast(e.message, "error"); }
+    finally { btn.disabled = false; }
+  }
+  $("#warmupBtn").addEventListener("click", quickWarmup);
+
+  // ---------------------------------------------------------------- hardware
+  $("#safeModeToggle").addEventListener("change", () => {
+    saveHardware({ safe_mode: $("#safeModeToggle").checked });
+  });
+  $("#ramPercent").addEventListener("input", () => {
+    $("#ramPercentOut").textContent = `${$("#ramPercent").value}%`;
+  });
+  $("#ramPercent").addEventListener("change", () => {
+    saveHardware({ safe_mode: false, ram_percent: +$("#ramPercent").value });
+  });
+  $("#gpuToggle").addEventListener("change", () => {
+    saveHardware({ gpu_enabled: $("#gpuToggle").checked });
+  });
+  $("#vramPercent").addEventListener("input", () => {
+    $("#vramPercentOut").textContent = `${$("#vramPercent").value}%`;
+  });
+  $("#vramPercent").addEventListener("change", () => {
+    saveHardware({ gpu_enabled: true, vram_percent: +$("#vramPercent").value });
+  });
+
+  // ---------------------------------------------------------------- move model
+  function openMove() {
+    if (!S.selected) { toast("Pick a model first", "error"); return; }
+    $("#moveDestination").value = `${S.selected.dir || ""}-moved`;
+    S.movePreview = null;
+    $("#movePreview").hidden = true;
+    $("#doMoveBtn").disabled = true;
+    $("#moveModal").hidden = false;
+  }
+  function closeMove() { $("#moveModal").hidden = true; }
+
+  async function previewMove() {
+    if (!S.selected) return;
+    const dest = $("#moveDestination").value.trim();
+    if (!dest) { toast("Enter a destination folder", "error"); return; }
+    const btn = $("#previewMoveBtn");
+    btn.disabled = true;
+    try {
+      const p = await api(`/api/models/${encodeURIComponent(S.selected.id)}/move/preview`, {
+        method: "POST", body: JSON.stringify({ destination: dest }),
+      });
+      S.movePreview = p;
+      $("#movePreview").hidden = false;
+      $("#moveName").textContent = p.name || S.selected.name;
+      $("#moveSize").textContent = p.size_label;
+      $("#moveFree").textContent = p.free_label;
+      $("#moveTarget").textContent = p.destination;
+      $("#moveMessage").textContent = p.message;
+      $("#doMoveBtn").disabled = !p.ok;
+    } catch (e) { toast(e.message, "error"); }
+    finally { btn.disabled = false; }
+  }
+
+  async function doMove() {
+    if (!S.selected || !S.movePreview) return;
+    const btn = $("#doMoveBtn");
+    btn.disabled = true;
+    btn.textContent = "Moving & verifying…";
+    try {
+      const r = await api(`/api/models/${encodeURIComponent(S.selected.id)}/move`, {
+        method: "POST", body: JSON.stringify({ destination: $("#moveDestination").value.trim() }),
+      });
+      closeMove();
+      await refreshModels();
+      await selectModel(S.selected.id);
+      toast(`Moved to ${r.moved_to}${r.resumed ? " · training resumed" : ""}`, "ok");
+    } catch (e) { toast(e.message, "error"); btn.disabled = false; }
+    finally { btn.textContent = "Move model safely"; }
+  }
+  $("#moveModelBtn").addEventListener("click", openMove);
+  $("#closeMove").addEventListener("click", closeMove);
+  $("#moveModal").addEventListener("click", (e) => { if (e.target === $("#moveModal")) closeMove(); });
+  $("#previewMoveBtn").addEventListener("click", previewMove);
+  $("#doMoveBtn").addEventListener("click", doMove);
 
   // ---------------------------------------------------------------- telemetry
   function renderTelemetryMeta(m) {
@@ -1287,6 +1448,7 @@
     renderScout(m.scout || ev.scout || S.scout);
     renderScopeProgress(m);
     renderSummary(m);
+    renderReadiness(m);
     updateSidebarLive();
 
     $("#mLoss").textContent = (Number(ev.loss) || 0).toFixed(4);
@@ -1392,6 +1554,9 @@
           $("#wsStatus").className = "status-badge " + statusClass(ev.status);
         }
         break;
+      case "hardware":
+        if (ev.hardware) renderHardware(ev.hardware);
+        break;
       case "error":
         toast(ev.message || "engine error", "error");
         break;
@@ -1446,6 +1611,7 @@
       S.health = await api("/api/health");
       setCore(!!S.health.core_present);
     } catch (_) { setCore(false); }
+    try { renderHardware(await api("/api/hardware")); } catch (_) { /* optional */ }
     try {
       const [scopes, models] = await Promise.all([api("/api/scopes"), api("/api/models")]);
       S.scopes = scopes.scopes || [];

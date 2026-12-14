@@ -89,6 +89,110 @@ void ark_madvise_drop(void *p, size_t n)
 #endif
 }
 
+size_t ark_cache_used_bytes(const ark_model_t *m)
+{
+    return m ? m->cache.used_bytes : 0u;
+}
+
+static void cache_evict_lru(ark_model_t *m)
+{
+    ark_tile_cache_t *c = &m->cache;
+    if (c->n == 0) return;
+    size_t victim = 0;
+    for (size_t i = 1; i < c->n; ++i)
+        if (c->v[i].used < c->v[victim].used) victim = i;
+    free(c->v[victim].data);
+    c->used_bytes -= c->v[victim].bytes;
+    c->evictions++;
+    if (victim + 1 < c->n)
+        memmove(&c->v[victim], &c->v[victim + 1],
+                (c->n - victim - 1) * sizeof(c->v[0]));
+    c->n--;
+}
+
+void ark_cache_clear(ark_model_t *m)
+{
+    if (!m) return;
+    for (size_t i = 0; i < m->cache.n; ++i) free(m->cache.v[i].data);
+    free(m->cache.v);
+    memset(&m->cache, 0, sizeof(m->cache));
+}
+
+void ark_cache_set_budget(ark_model_t *m, size_t bytes)
+{
+    if (!m) return;
+    m->cache.budget_bytes = bytes;
+    while (m->cache.used_bytes > m->cache.budget_bytes && m->cache.n)
+        cache_evict_lru(m);
+    if (bytes == 0) {
+        ark_cache_clear(m);
+        m->tile_bytes = ARK_TILE_BYTES;
+        return;
+    }
+    size_t tile = bytes / 8u;
+    if (tile < ARK_TILE_BYTES) tile = ARK_TILE_BYTES;
+    if (tile > 32u * 1024u * 1024u) tile = 32u * 1024u * 1024u;
+    m->tile_bytes = tile;
+}
+
+const int8_t *ark_cache_get(ark_model_t *m, int tensor, size_t row0,
+                            size_t nrows, size_t cols)
+{
+    if (!m || m->cache.budget_bytes == 0) return NULL;
+    ark_tile_cache_t *c = &m->cache;
+    for (size_t i = 0; i < c->n; ++i) {
+        ark_cache_entry_t *e = &c->v[i];
+        if (e->tensor == tensor && e->row0 == row0 && e->nrows == nrows &&
+            e->cols == cols) {
+            e->used = ++c->clock;
+            c->hits++;
+            return e->data;
+        }
+    }
+    c->misses++;
+    return NULL;
+}
+
+void ark_cache_put(ark_model_t *m, int tensor, size_t row0, size_t nrows,
+                   size_t cols, const int8_t *data)
+{
+    if (!m || !data || m->cache.budget_bytes == 0) return;
+    size_t bytes = nrows * cols;
+    if (bytes == 0 || bytes > m->cache.budget_bytes) return;
+    ark_tile_cache_t *c = &m->cache;
+    for (size_t i = 0; i < c->n; ++i) {
+        ark_cache_entry_t *e = &c->v[i];
+        if (e->tensor == tensor && e->row0 == row0 && e->nrows == nrows &&
+            e->cols == cols) {
+            memcpy(e->data, data, bytes);
+            e->used = ++c->clock;
+            return;
+        }
+    }
+    while (c->used_bytes + bytes > c->budget_bytes && c->n)
+        cache_evict_lru(m);
+    if (c->n == c->cap) {
+        size_t cap = c->cap ? c->cap * 2u : 64u;
+        ark_cache_entry_t *nv = (ark_cache_entry_t *)realloc(
+            c->v, cap * sizeof(c->v[0]));
+        if (!nv) return;
+        c->v = nv;
+        c->cap = cap;
+    }
+    int8_t *copy = (int8_t *)malloc(bytes);
+    if (!copy) return;
+    memcpy(copy, data, bytes);
+    ark_cache_entry_t *e = &c->v[c->n++];
+    e->tensor = tensor;
+    e->row0 = row0;
+    e->nrows = nrows;
+    e->cols = cols;
+    e->data = copy;
+    e->bytes = bytes;
+    e->used = ++c->clock;
+    c->used_bytes += bytes;
+}
+
 size_t ark_tensor_rows(const ark_tensor_entry_t *t)
 {
     return t->ndim >= 1 ? (size_t)t->dims[0] : 1u;
@@ -122,6 +226,7 @@ int ark_model_open(ark_model_t *m, const char *path, int writable)
     memset(m, 0, sizeof(*m));
     m->fd = -1;
     m->cap_tensor = -1;
+    m->tile_bytes = ARK_TILE_BYTES;
     m->writable = writable;
     snprintf(m->path, sizeof(m->path), "%s", path);
 
@@ -183,6 +288,7 @@ void ark_model_close(ark_model_t *m)
     free(m->cap_x);
     free(m->cap_y);
     m->cap_x = m->cap_y = NULL;
+    ark_cache_clear(m);
     if (!m->map) return;
     if (m->writable) memcpy(m->map, &m->hdr, sizeof(m->hdr));
 #if defined(ARK_HAVE_MMAP)

@@ -14,7 +14,7 @@
 #include <string.h>
 #include <math.h>
 
-#define ARK_VERSION "1.4.0"
+#define ARK_VERSION "1.5.0"
 #define ARK_MAGIC "ARKMDL01"
 #define ARK_MAX_TENSORS 2048
 #define ARK_NAME_LEN 32
@@ -30,6 +30,22 @@
 #define ARK_MAX_ACTIVE_HOPS 32
 #define ARK_FLAG_FP32_IO 1u
 #define ARK_FLAG_FP32_ALL 2u
+#define ARK_GPU_NAME_LEN 128
+
+typedef struct {
+    int  detected;
+    char name[ARK_GPU_NAME_LEN];
+    char backend[32];
+    int  vram_total_mb;
+    int  vram_free_mb;
+    char reason[160];
+} ark_gpu_info_t;
+
+int  ark_gpu_probe(ark_gpu_info_t *out);
+int  ark_gpu_init(int enabled, int vram_mb);
+void ark_gpu_shutdown(void);
+int  ark_gpu_active(void);
+const char *ark_gpu_backend(void);
 
 enum {
     ARK_Q_TERNARY = 0, /* 1.58-bit: -1/0/+1, 5 per byte */
@@ -88,6 +104,28 @@ typedef struct {
 } ark_tensor_entry_t;
 
 typedef struct {
+    int      tensor;
+    size_t   row0;
+    size_t   nrows;
+    size_t   cols;
+    int8_t  *data;
+    size_t   bytes;
+    uint64_t used;
+} ark_cache_entry_t;
+
+typedef struct {
+    ark_cache_entry_t *v;
+    size_t             n;
+    size_t             cap;
+    size_t             budget_bytes;
+    size_t             used_bytes;
+    uint64_t           clock;
+    uint64_t           hits;
+    uint64_t           misses;
+    uint64_t           evictions;
+} ark_tile_cache_t;
+
+typedef struct {
     ark_header_t         hdr;
     ark_tensor_entry_t   tensors[ARK_MAX_TENSORS];
     int                  n_tensors;
@@ -98,6 +136,8 @@ typedef struct {
     char                 path[512];
     int8_t              *mm_buf[2];   /* reusable unpack buffers for streaming matmul */
     size_t               mm_cap;
+    size_t               tile_bytes;  /* adaptive streaming tile size */
+    ark_tile_cache_t     cache;       /* pinned unpacked hot tiles */
 
     /* One-tile activation capture used by tile-subspace MeZO. */
     int                  cap_tensor;
@@ -153,6 +193,13 @@ int  ark_model_repack_layers(const char *path, uint32_t new_layers,
 int  ark_preset_config(const char *name, ark_header_t *hdr);
 
 void ark_madvise_drop(void *p, size_t n);
+void ark_cache_set_budget(ark_model_t *m, size_t bytes);
+void ark_cache_clear(ark_model_t *m);
+const int8_t *ark_cache_get(ark_model_t *m, int tensor, size_t row0,
+                            size_t nrows, size_t cols);
+void ark_cache_put(ark_model_t *m, int tensor, size_t row0, size_t nrows,
+                   size_t cols, const int8_t *data);
+size_t ark_cache_used_bytes(const ark_model_t *m);
 double ark_rss_mb(void);
 double ark_now_sec(void);
 uint64_t ark_unix_time(void);
