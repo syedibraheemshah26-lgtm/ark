@@ -135,15 +135,17 @@
         <article class="card disk-card" id="diskCard">
           <div class="card-head">
             <div><span class="kicker">ELASTIC DISK</span><h3>Disk space &amp; capacity</h3></div>
-            <span class="hint" id="diskHint">Pause training to repack</span>
-          </div>
-          <div class="disk-budget-head">
-            <div><b id="diskBudgetLabel">Optimal · full fidelity</b><span class="hint" id="diskSizeLabel">—</span></div>
             <button class="btn ghost small" id="applyDiskBtn" type="button">Apply disk size</button>
           </div>
-          <input type="range" id="diskSlider" min="0" max="1000" value="1000" step="1">
-          <div class="fidelity-row"><div class="fidelity-track"><i id="diskFidelityBar"></i></div><span id="diskFidelityLabel">100% Full Capacity</span></div>
-          <p class="tiny-note" id="diskNote">Shrinking folds adjacent physical blocks; expanding unrolls them again. Weights stay safe and RAM stays under 150 MB.</p>
+          <div class="card-body disk-body">
+            <div class="disk-budget-head">
+              <div><b id="diskBudgetLabel">Optimal · full fidelity</b><span class="hint" id="diskSizeLabel">—</span></div>
+              <span class="hint" id="diskHint">Drag left to squeeze · right to restore</span>
+            </div>
+            <input type="range" id="diskSlider" min="0" max="1000" value="1000" step="1">
+            <div class="fidelity-row"><div class="fidelity-track"><i id="diskFidelityBar"></i></div><span id="diskFidelityLabel">100% Full Capacity</span></div>
+            <p class="tiny-note" id="diskNote">Shrinking folds adjacent physical blocks; expanding unrolls them again. Weights stay safe and RAM stays under 150 MB.</p>
+          </div>
         </article>
 
         <article class="card storage-card">
@@ -151,11 +153,13 @@
             <div><span class="kicker">STORAGE</span><h3>Model location</h3></div>
             <button class="btn ghost small" id="moveModelBtn" type="button">Move to Another Folder / Drive</button>
           </div>
-          <div class="storage-facts">
-            <div><span>Current path</span><b id="storePath">—</b></div>
-            <div><span>Total disk size</span><b id="storeSize">—</b></div>
+          <div class="card-body">
+            <div class="storage-facts">
+              <div><span>Current path</span><b id="storePath">—</b></div>
+              <div><span>Total disk size</span><b id="storeSize">—</b></div>
+            </div>
+            <p class="tiny-note" id="storeNote">Move a model at any time. Training pauses cleanly, files are checksum-verified, and training resumes from the new drive.</p>
           </div>
-          <p class="tiny-note" id="storeNote">Move a model at any time. Training pauses cleanly, files are checksum-verified, and training resumes from the new drive.</p>
         </article>
 
         <article class="card hardware-card">
