@@ -134,7 +134,8 @@ The engine stores one compact physical brain and reuses it with a **mixture of l
 - **Loop capacity** comes from a small set of per-step embeddings/gates and QK adapters. Adding virtual layers adds a few kilobytes, not another full transformer.
 - **Active hop budget** is bounded at 32 (default 16). A forward pass visits at most 32 loop slots, not all `K` virtual layers, so compute and RAM stay flat as `K` grows from 1 to 4096.
 - **Recurrent state** is sized by the hop budget (`K_max = 32`), never by the virtual loop count.
-- **Closed-form RLS readout** accumulates compact `d_model × d_model` and `d_model × vocab` correlations, then solves the vocabulary projection directly with Cholesky. **Forward-local analytic updates** adjust one 2 MB tile from a short activation capture and release it immediately. No backward graph, no optimizer file, no full-model activation cache.
+- **Closed-form RLS readout** accumulates compact `d_model × d_model` and `d_model × vocab` correlations, then solves the vocabulary projection directly with Cholesky on a warmup schedule (steps 1/3/7, then every 15). **Forward-local analytic updates** adjust one 2 MB tile from a short activation capture and release it immediately. No backward graph, no optimizer file, no full-model activation cache.
+- **Hot/cold ternary kernels.** Cold streamed tiles use bit-slice POPCNT (`+1`/`-1` masks × eight activation bit-planes); hot pinned cache tiles use the AVX2/NEON int8 dot. The tile cache also stores the twin masks, so a cold tile never needs a second unpack. On the 50M probe this cuts a 64-token step from 20–30 s to about **0.38 s** while the engine stays at ~14 MB RAM.
 - **Live controls:** set compute threads and active loop hops in the New Model dialog; thread changes are picked up between steps via `threads.cfg`.
 
 The result: a ~48 MB compact file can expose ~1 T virtual parameters while the engine stays under ~50 MB of RAM. At full fidelity, the same 1 T brain is a ~191 GB `.arkmodel` file streamed through the same 2 MB tile buffer.
@@ -168,6 +169,22 @@ Results are cleaned, deduplicated with SHA-256, and appended to the bundled seed
 Datasets are assembled in a rolling UTF-8 buffer capped at **20 MB**. When the cap is reached, the oldest chunks are dropped and the newest tail is kept; `tokens.bin` is capped at 20 MB (5,000,000 int32 tokens) by the same policy. Scopes can be changed after creation while training is paused. The tokenizer and token stream are rebuilt automatically, and per-scope step/token counts are preserved.
 
 > **Honest note:** RLS and local analytic updates replace random MeZO guesses, so tiny FP32 models lock onto spelling, turn structure, and common answers in 20–30 steps. Large quantized models still stream real `.arkmodel` weights through the 2 MB tile buffer, and CPU training cost grows with context length. The bundled conversation memory is local retrieval over the model's own `data.txt`, never a cloud call.
+
+---
+
+### CPU step-speed benchmark
+
+The repo ships a repeatable CPU-only benchmark:
+
+```bash
+python3 tests/benchmark_50m.py
+```
+
+It creates a 50M virtual folded model, trains 10 steps at 64 tokens, checks the
+`.arkmodel`, RAM bound, decreasing loss, and spaced chat text. A reference run
+on the 4-vCPU container reports about **0.38 s/step**, **13–14 MB peak engine
+RAM**, and a loss move from **6.65 → 6.03**. The hot path uses `-march=native`
+when available, OpenMP when available, and a portable scalar fallback otherwise.
 
 ---
 
@@ -211,7 +228,7 @@ No backward graph and no AdamW state.
 ```text
 A += Σ h hᵀ                    # d_model × d_model
 B[:, y] += Σ h                 # d_model × vocab
-W_head = (A + λI)⁻¹ B           # Cholesky solve, every step
+W_head = (A + λI)⁻¹ B           # Cholesky solve, amortized
 tile ← tile − lr · ∇ local-predictive-loss(tile)
 ```
 

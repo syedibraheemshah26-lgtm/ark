@@ -148,10 +148,16 @@ def _optimal_loops(target: int, quant: str, budget: int | None) -> int:
 
 
 def _solve_physical(physical_target: int, vocab: int, quant: str,
-                    loops: int) -> tuple[int, int, int, int, int, int, float] | None:
+                    loops: int, max_d: int | None = None,
+                    min_d: int | None = None
+                    ) -> tuple[int, int, int, int, int, int, float] | None:
     target = max(500_000, int(physical_target))
     best = None
     for d in D_CANDIDATES:
+        if max_d is not None and d > max_d:
+            continue
+        if min_d is not None and d < min_d:
+            continue
         heads = 8 if d <= 384 else (16 if d <= 4096 else 32)
         kv_heads = 2 if d <= 1024 or d >= 4096 else 4
         if d % heads != 0:
@@ -182,7 +188,16 @@ def estimate_shape(target_params, quant: str | None = None,
     target = min(MAX_TARGET, max(500_000, parse_params(target_params)))
     budget = parse_bytes(disk_budget)
     tiny = target <= 2_000_000
-    min_loops = 2 if target <= 10_000_000 else 1
+    # Medium brains stay physically compact and are folded 8-16x so the hot
+    # working set fits in laptop L2/L3 instead of streaming 50M+ raw weights.
+    if target <= 10_000_000:
+        min_loops = 2
+    elif target <= 30_000_000:
+        min_loops = 8
+    elif target <= 500_000_000:
+        min_loops = 16
+    else:
+        min_loops = 1
     if tiny:
         quant = "fp32"
         vocab = 256
@@ -194,7 +209,10 @@ def estimate_shape(target_params, quant: str | None = None,
         loops = max(min_loops, _optimal_loops(target, quant, budget))
         physical_target = max(500_000, int(round(target / loops)))
 
-    solved = _solve_physical(physical_target, vocab, quant, loops)
+    compact_medium = 10_000_000 < target <= 500_000_000
+    solved = _solve_physical(physical_target, vocab, quant, loops,
+                             max_d=384 if compact_medium else None,
+                             min_d=256 if compact_medium else None)
     if solved is None:
         # Conservative compact fallback, still O(1) in RAM.
         d, ff, layers, loops = 1792, 7168, 5, max(loops, 1)
@@ -208,6 +226,11 @@ def estimate_shape(target_params, quant: str | None = None,
     virtual = phys * actual_loops
     if abs(virtual - target) / target > 0.20 and loops > 1:
         actual_loops = max(1, min(CAPACITY_LOOPS, int(math.ceil(target / max(1, phys)))))
+        virtual = phys * actual_loops
+    # At the top of the fold range, round up to the full 4096-loop capacity so
+    # a 1T probe keeps the promised O(1) envelope after a tokenizer resize.
+    if actual_loops >= CAPACITY_LOOPS - 16:
+        actual_loops = CAPACITY_LOOPS
         virtual = phys * actual_loops
     ram = _ram_mb(d, layers, quant, vocab, heads, kv_heads)
     disk = _disk_bytes(phys, quant)

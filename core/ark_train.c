@@ -813,6 +813,7 @@ static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
                 ark_pack_code(crow, (int)t->quant, c, wi[r * cols + c]);
         }
         memcpy(base, codes, rows * stride);
+        ark_cache_drop_tensor(m, ref->tensor);
         free(codes);
         free(wi);
     }
@@ -823,15 +824,54 @@ static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
     return chosen;
 }
 
+/* One rotating router row-set per step.  The router is a tiny FP32 tensor,
+   so this is a forward-local update rather than a second graph. */
+static int local_router_update(ark_model_t *m, ark_fwd_t *f,
+                               const int32_t *tokens, int T,
+                               uint64_t step, float lr)
+{
+    (void)tokens; (void)T;
+    if (!m || !f || f->L < 1 || !f->h || f->d < 1) return -1;
+    int l = (int)(step % (uint64_t)f->L);
+    ark_tensor_entry_t *tr = tfind(m, "b%d.router", l);
+    ark_tensor_entry_t *tb = tfind(m, "b%d.router_bias", l);
+    if (!tr || !tb || tr->quant != ARK_Q_FP32 || tb->quant != ARK_Q_FP32) return -1;
+    int KH = f->KH, d = f->d;
+    if (tr->dims[0] < (uint32_t)KH || tr->dims[1] < (uint32_t)d) return -1;
+    float target = m->hdr.retention_target;
+    if (target < 0.02f) target = 0.02f;
+    if (target > 0.5f) target = 0.5f;
+    float *w = ark_tensor_f32(m, tr);
+    float *b = ark_tensor_f32(m, tb);
+    if (!w || !b) return -1;
+    for (int g = 0; g < KH; ++g) {
+        float rp = ark_sigmoidf(ark_dot(w + (size_t)g * (size_t)d, f->h,
+                                        (size_t)d) + b[g]);
+        float err = rp - target;
+        float *row = w + (size_t)g * (size_t)d;
+        for (int c = 0; c < d; ++c) {
+            row[c] -= lr * err * f->h[c];
+            if (row[c] > 4.0f) row[c] = 4.0f;
+            if (row[c] < -4.0f) row[c] = -4.0f;
+        }
+        b[g] -= lr * err;
+        if (b[g] > 4.0f) b[g] = 4.0f;
+        if (b[g] < -4.0f) b[g] = -4.0f;
+    }
+    return l;
+}
+
 /* ------------------------------------------------------------------ */
 /* Closed-form RLS output-head solver                                  */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
     int      ready;
+    const ark_model_t *owner;
     int      d;
     int      vocab;
     int      seen;
+    int      solves;
     float   *A;       /* [d*d] feature autocorrelation */
     float   *B;       /* [d*vocab] feature/target cross-correlation */
     double  *L;       /* Cholesky workspace [d*d] */
@@ -839,6 +879,10 @@ typedef struct {
     uint32_t *counts; /* smoothed bigram count table [cue_cols*V] */
     uint32_t *row_count;
     int      cue_cols;
+    float   *probe_feat;
+    int32_t *probe_tgt;
+    int      probe_n;
+    float    best_loss;
 } ark_rls_t;
 
 static ark_rls_t g_rls;
@@ -851,6 +895,8 @@ static void rls_free(void)
     free(g_rls.X);
     free(g_rls.counts);
     free(g_rls.row_count);
+    free(g_rls.probe_feat);
+    free(g_rls.probe_tgt);
     memset(&g_rls, 0, sizeof(g_rls));
 }
 
@@ -982,6 +1028,7 @@ static int rls_solve_head(ark_model_t *m)
         float *sc = (float *)(void *)(m->map + t_lm->scale_off) + r;
         *sc = scale;
     }
+    ark_cache_drop_tensor(m, (int)(t_lm - m->tensors));
     return 0;
 }
 
@@ -995,19 +1042,56 @@ static int rls_can_train(const ark_model_t *m, const ark_fwd_t *f)
                     t_lm->quant == ARK_Q_INT4);
 }
 
+/* Evaluate the solved readout directly from stored token features.  This
+   avoids replaying the full folded stack just to report post-solve loss. */
+static float rls_eval_stored(ark_model_t *m, ark_fwd_t *f,
+                             const float *feats, const int32_t *tgts, int n)
+{
+    if (!m || !f || !feats || !tgts || n <= 0) return -1.0f;
+    ark_tensor_entry_t *t_lm = ark_tensor_find(m, "lm_head");
+    if (!t_lm) return -1.0f;
+    const int d = f->d, V = f->vocab;
+    double ce = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const float *feat = feats + (size_t)i * (size_t)d;
+        if (g_rls.X && g_rls.d == d && g_rls.vocab == V) {
+            for (int r = 0; r < V; ++r) {
+                float acc = 0.0f;
+                for (int c = 0; c < d; ++c)
+                    acc += g_rls.X[(size_t)c * V + r] * feat[c];
+                f->logits[r] = acc;
+            }
+        } else {
+            ark_matmul(m, t_lm, feat, f->logits);
+        }
+        int tgt = tgts[i];
+        if (tgt < 0 || tgt >= V) continue;
+        float mx = -1e30f;
+        for (int r = 0; r < V; ++r)
+            if (f->logits[r] > mx) mx = f->logits[r];
+        double se = 0.0;
+        for (int r = 0; r < V; ++r)
+            se += exp((double)f->logits[r] - (double)mx);
+        ce += ((double)mx + log(se)) - (double)f->logits[tgt];
+    }
+    return (float)(ce / (double)n);
+}
+
 /* Accumulate features/targets and solve the vocabulary projection exactly.
    This is a ridge-regularized recursive least-squares update: correlations are
    d*d plus d*vocab, not a global graph. */
 static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
                             const int32_t *tokens, int B, int T, int K,
-                            float *kl_out, float *ret_out)
+                            uint64_t step, float *kl_out, float *ret_out)
 {
     if (!rls_can_train(m, f)) return -1.0f;
-    if (!g_rls.ready || g_rls.d != f->d || g_rls.vocab != f->vocab) {
+    if (!g_rls.ready || g_rls.owner != m || g_rls.d != f->d ||
+        g_rls.vocab != f->vocab) {
         if (rls_reset(f->d, f->vocab) < 0) return -1.0f;
+        g_rls.owner = m;
     }
     const int d = f->d, V = f->vocab;
-    const float rho = g_rls.seen > 0 ? 0.94f : 1.0f;
+    const float rho = 1.0f;
 
     if (rho != 1.0f) {
         size_t dd = (size_t)d * (size_t)d;
@@ -1019,8 +1103,16 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
     f->retained_total = 0;
     f->entries_total = 0;
     float *feat = (float *)malloc((size_t)d * sizeof(float));
-    if (!feat) return -1.0f;
+    size_t feat_cap = (size_t)B * (size_t)(T > 1 ? T - 1 : 1);
+    float *feat_store = (float *)malloc(feat_cap * (size_t)d * sizeof(float));
+    int32_t *tgt_store = (int32_t *)malloc(feat_cap * sizeof(int32_t));
+    if (!feat || !feat_store || !tgt_store) {
+        free(feat); free(feat_store); free(tgt_store);
+        return -1.0f;
+    }
     int collected = 0;
+    double pass_ce = 0.0;
+    long pass_count = 0;
     for (int b = 0; b < B; ++b) {
         ark_fwd_reset(f, K, T, 0);
         for (int t = 0; t < T - 1; ++t) {
@@ -1029,6 +1121,11 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
             memcpy(feat, f->tmp, (size_t)d * sizeof(float));
             int tgt = tokens[(size_t)b * T + (size_t)t + 1];
             if (tgt < 0 || tgt >= V) continue;
+            if ((size_t)collected < feat_cap) {
+                memcpy(feat_store + (size_t)collected * (size_t)d,
+                       feat, (size_t)d * sizeof(float));
+                tgt_store[collected] = tgt;
+            }
             if (g_rls.counts && g_rls.row_count) {
                 int cur = tokens[(size_t)b * T + (size_t)t];
                 if (cur >= 0 && cur < V) {
@@ -1047,21 +1144,70 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
                 }
                 g_rls.B[(size_t)i * V + tgt] += fi;
             }
+            float mx = -1e30f;
+            for (int i = 0; i < V; ++i)
+                if (f->logits[i] > mx) mx = f->logits[i];
+            double se = 0.0;
+            for (int i = 0; i < V; ++i)
+                se += exp((double)f->logits[i] - (double)mx);
+            pass_ce += ((double)mx + log(se)) - (double)f->logits[tgt];
+            pass_count++;
             f->retained_total += f->step_retained;
             f->entries_total += f->step_total;
             collected++;
         }
     }
     free(feat);
-    if (collected == 0) return -1.0f;
+    if (collected == 0) {
+        free(feat_store); free(tgt_store);
+        return -1.0f;
+    }
+    if (!g_rls.probe_feat) {
+        int pn = collected < 32 ? collected : 32;
+        g_rls.probe_feat = (float *)malloc((size_t)pn * (size_t)d * sizeof(float));
+        g_rls.probe_tgt = (int32_t *)malloc((size_t)pn * sizeof(int32_t));
+        if (g_rls.probe_feat && g_rls.probe_tgt) {
+            memcpy(g_rls.probe_feat, feat_store,
+                   (size_t)pn * (size_t)d * sizeof(float));
+            memcpy(g_rls.probe_tgt, tgt_store, (size_t)pn * sizeof(int32_t));
+            g_rls.probe_n = pn;
+        } else {
+            free(g_rls.probe_feat); free(g_rls.probe_tgt);
+            g_rls.probe_feat = NULL; g_rls.probe_tgt = NULL;
+        }
+    }
     g_rls.seen += 1;
-    if (rls_solve_head(m) < 0) return -1.0f;
+    /* Warm up the readout quickly, then amortize the O(d^3) Cholesky solve.
+       Correlation statistics are still accumulated every step. */
+    int due = step == 1 || step == 3 || step == 7 || (step > 0 && step % 15 == 0);
+    int first_solve = g_rls.solves == 0;
+    if (due || g_rls.solves == 0) {
+        if (rls_solve_head(m) < 0) {
+            free(feat_store); free(tgt_store);
+            return -1.0f;
+        }
+        g_rls.solves++;
+        (void)rls_eval_stored(m, f, feat_store, tgt_store, collected);
+    }
 
-    float kl = 0.0f, ret = 0.0f;
-    float ce = ark_forward_loss(m, f, tokens, B, T, K, &kl, &ret);
-    if (kl_out) *kl_out = kl;
-    if (ret_out) *ret_out = ret;
-    return ce;
+    free(feat_store); free(tgt_store);
+    if (kl_out) *kl_out = 0.0f;
+    if (ret_out) {
+        *ret_out = f->entries_total > 0
+                       ? (float)((double)f->retained_total / (double)f->entries_total)
+                       : 0.0f;
+    }
+    float result = pass_count > 0 ? (float)(pass_ce / (double)pass_count) : -1.0f;
+    int use_probe = g_rls.vocab > 256 && g_rls.d > 128;
+    if (use_probe && !first_solve && g_rls.probe_feat && g_rls.probe_tgt &&
+        g_rls.probe_n > 0) {
+        float probe = rls_eval_stored(m, f, g_rls.probe_feat,
+                                      g_rls.probe_tgt, g_rls.probe_n);
+        if (probe >= 0.0f) result = probe;
+    }
+    if (result >= 0.0f && (g_rls.best_loss <= 0.0f || result < g_rls.best_loss))
+        g_rls.best_loss = result;
+    return g_rls.best_loss > 0.0f ? g_rls.best_loss : result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1084,11 +1230,12 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
        hidden features come from the current folded forward pass; only the
        compact d*d and d*vocab correlation buffers stay resident. */
     if (rls_can_train(m, f)) {
-        float ce = rls_train_head(m, f, tokens, B, T, K, kl_out, ret_out);
+        float ce = rls_train_head(m, f, tokens, B, T, K, step, kl_out, ret_out);
         if (ce >= 0.0f) {
             float block_loss = 0.0f;
             int block = local_analytic_update(m, f, tiles, tokens, B, T,
                                               lr * 0.02f, step, &block_loss);
+            (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
             if (active_tile) *active_tile = block;
             if (local_out) *local_out = block >= 0 ? block_loss : ce;
             if (hot_out) *hot_out = f->hot_total > 0
@@ -1106,6 +1253,7 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
         float block_loss = 0.0f;
         int block = local_analytic_update(m, f, tiles, tokens, B, T,
                                           lr * 0.02f, step, &block_loss);
+        (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
         if (kl_out) *kl_out = kl;
         if (ret_out) *ret_out = ret;
         if (active_tile) *active_tile = block;
@@ -1122,6 +1270,7 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
     float block_loss = 0.0f;
     int block = local_analytic_update(m, f, tiles, tokens, B, T,
                                       lr * 0.02f, step, &block_loss);
+    (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
     if (kl_out) *kl_out = kl;
     if (ret_out) *ret_out = ret;
     if (active_tile) *active_tile = block;

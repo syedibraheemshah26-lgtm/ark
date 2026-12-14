@@ -102,6 +102,8 @@ static void cache_evict_lru(ark_model_t *m)
     for (size_t i = 1; i < c->n; ++i)
         if (c->v[i].used < c->v[victim].used) victim = i;
     free(c->v[victim].data);
+    free(c->v[victim].pos_mask);
+    free(c->v[victim].neg_mask);
     c->used_bytes -= c->v[victim].bytes;
     c->evictions++;
     if (victim + 1 < c->n)
@@ -113,7 +115,11 @@ static void cache_evict_lru(ark_model_t *m)
 void ark_cache_clear(ark_model_t *m)
 {
     if (!m) return;
-    for (size_t i = 0; i < m->cache.n; ++i) free(m->cache.v[i].data);
+    for (size_t i = 0; i < m->cache.n; ++i) {
+        free(m->cache.v[i].data);
+        free(m->cache.v[i].pos_mask);
+        free(m->cache.v[i].neg_mask);
+    }
     free(m->cache.v);
     memset(&m->cache, 0, sizeof(m->cache));
 }
@@ -153,18 +159,45 @@ const int8_t *ark_cache_get(ark_model_t *m, int tensor, size_t row0,
     return NULL;
 }
 
+const uint64_t *ark_cache_get_ternary(ark_model_t *m, int tensor, size_t row0,
+                                      size_t nrows, size_t cols,
+                                      const uint64_t **neg_out)
+{
+    if (neg_out) *neg_out = NULL;
+    if (!m || m->cache.budget_bytes == 0) return NULL;
+    ark_tile_cache_t *c = &m->cache;
+    for (size_t i = 0; i < c->n; ++i) {
+        ark_cache_entry_t *e = &c->v[i];
+        if (e->tensor == tensor && e->row0 == row0 && e->nrows == nrows &&
+            e->cols == cols && e->pos_mask && e->neg_mask) {
+            e->used = ++c->clock;
+            c->hits++;
+            if (neg_out) *neg_out = e->neg_mask;
+            return e->pos_mask;
+        }
+    }
+    c->misses++;
+    return NULL;
+}
+
 void ark_cache_put(ark_model_t *m, int tensor, size_t row0, size_t nrows,
                    size_t cols, const int8_t *data)
 {
     if (!m || !data || m->cache.budget_bytes == 0) return;
-    size_t bytes = nrows * cols;
-    if (bytes == 0 || bytes > m->cache.budget_bytes) return;
+    size_t data_bytes = nrows * cols;
+    if (data_bytes == 0 || data_bytes > m->cache.budget_bytes) return;
+    int ternary = m->tensors[tensor].quant == ARK_Q_TERNARY;
+    size_t words = ternary ? (cols + 63u) / 64u : 0u;
+    size_t mask_bytes = ternary ? nrows * words * 2u * sizeof(uint64_t) : 0u;
+    size_t bytes = data_bytes + mask_bytes;
     ark_tile_cache_t *c = &m->cache;
     for (size_t i = 0; i < c->n; ++i) {
         ark_cache_entry_t *e = &c->v[i];
         if (e->tensor == tensor && e->row0 == row0 && e->nrows == nrows &&
             e->cols == cols) {
-            memcpy(e->data, data, bytes);
+            memcpy(e->data, data, data_bytes);
+            if (ternary && e->pos_mask && e->neg_mask)
+                ark_tern_masks_from_i8(data, nrows, cols, e->pos_mask, e->neg_mask);
             e->used = ++c->clock;
             return;
         }
@@ -179,18 +212,53 @@ void ark_cache_put(ark_model_t *m, int tensor, size_t row0, size_t nrows,
         c->v = nv;
         c->cap = cap;
     }
-    int8_t *copy = (int8_t *)malloc(bytes);
+    int8_t *copy = (int8_t *)malloc(data_bytes);
     if (!copy) return;
-    memcpy(copy, data, bytes);
+    memcpy(copy, data, data_bytes);
+    uint64_t *pos = NULL, *neg = NULL;
+    if (ternary) {
+        pos = (uint64_t *)calloc((nrows && words) ? nrows * words : 1u,
+                                 sizeof(uint64_t));
+        neg = (uint64_t *)calloc((nrows && words) ? nrows * words : 1u,
+                                 sizeof(uint64_t));
+        if (!pos || !neg) {
+            free(copy); free(pos); free(neg);
+            return;
+        }
+        ark_tern_masks_from_i8(data, nrows, cols, pos, neg);
+    }
     ark_cache_entry_t *e = &c->v[c->n++];
+    memset(e, 0, sizeof(*e));
     e->tensor = tensor;
     e->row0 = row0;
     e->nrows = nrows;
     e->cols = cols;
     e->data = copy;
+    e->pos_mask = pos;
+    e->neg_mask = neg;
+    e->mask_words = words;
     e->bytes = bytes;
     e->used = ++c->clock;
     c->used_bytes += bytes;
+}
+
+void ark_cache_drop_tensor(ark_model_t *m, int tensor)
+{
+    if (!m) return;
+    ark_tile_cache_t *c = &m->cache;
+    for (size_t i = 0; i < c->n; ) {
+        if (c->v[i].tensor == tensor) {
+            free(c->v[i].data);
+            free(c->v[i].pos_mask);
+            free(c->v[i].neg_mask);
+            c->used_bytes -= c->v[i].bytes;
+            if (i + 1 < c->n)
+                memmove(&c->v[i], &c->v[i + 1], (c->n - i - 1) * sizeof(c->v[0]));
+            c->n--;
+        } else {
+            ++i;
+        }
+    }
 }
 
 size_t ark_tensor_rows(const ark_tensor_entry_t *t)
@@ -283,8 +351,15 @@ void ark_model_close(ark_model_t *m)
     if (!m) return;
     free(m->mm_buf[0]);
     free(m->mm_buf[1]);
+    free(m->mm_pos[0]);
+    free(m->mm_pos[1]);
+    free(m->mm_neg[0]);
+    free(m->mm_neg[1]);
     m->mm_buf[0] = m->mm_buf[1] = NULL;
+    m->mm_pos[0] = m->mm_pos[1] = NULL;
+    m->mm_neg[0] = m->mm_neg[1] = NULL;
     m->mm_cap = 0;
+    m->mm_mask_cap = 0;
     free(m->cap_x);
     free(m->cap_y);
     m->cap_x = m->cap_y = NULL;

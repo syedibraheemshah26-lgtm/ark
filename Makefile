@@ -8,10 +8,18 @@ endif
 CORE_SRC = core/ark_math.c core/ark_stream.c core/ark_train.c core/ark_gpu.c core/main.c
 CORE_HDR = core/ark_core.h
 
-# Probe optional OpenMP and AVX2 so the same Makefile also works on ARM/Termux.
+# Probe native ISA, OpenMP and AVX2. PORTABLE=1 keeps cross-builds safe.
+PORTABLE ?= 0
+ifeq ($(PORTABLE),1)
+NATIVEFLAGS :=
+else ifneq ($(CROSS_COMPILE),)
+NATIVEFLAGS :=
+else
+NATIVEFLAGS := $(shell printf 'int main(void){return 0;}\n' | $(CC) -march=native -x c - -o /dev/null 2>/dev/null && echo -march=native)
+endif
 OMPFLAGS := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fopenmp -x c - -o /dev/null 2>/dev/null && echo -fopenmp)
 SIMDFLAGS := $(shell printf 'int main(void){return 0;}\n' | $(CC) -mavx2 -x c - -o /dev/null 2>/dev/null && echo -mavx2)
-CFLAGS += $(OMPFLAGS) $(SIMDFLAGS)
+CFLAGS += $(NATIVEFLAGS) $(OMPFLAGS) $(SIMDFLAGS)
 
 .PHONY: all core run test clean
 

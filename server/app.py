@@ -921,6 +921,11 @@ class Run:
         meta["tokens_trained"] = tokens
         meta["loss"] = ev.get("loss")
         meta["ppl"] = ev.get("ppl")
+        if ev.get("loss") is not None and step > 0:
+            hist = meta.setdefault("loss_history", [])
+            hist.append([step, ev.get("loss")])
+            if len(hist) > 200:
+                del hist[:-200]
         meta["elapsed"] = ev.get("elapsed", meta.get("elapsed", 0))
         meta["cur_loops"] = ev.get("loops", meta.get("cur_loops", 1))
         meta["cur_ctx"] = ev.get("ctx", meta.get("cur_ctx", 256))
@@ -1233,6 +1238,13 @@ class Manager:
                 name = (payload.get("name") or f"{shape['target_label']} model").strip()[:60]
                 vocab_target = int(payload.get("vocab") or shape["vocab"])
                 tok = self._get_tokenizer(text, vocab_target)
+                # The tokenizer may use fewer merges than requested on a small
+                # corpus. Re-solve against its real vocabulary so a 50M target
+                # keeps its 8-16x folded physical budget instead of falling
+                # short of the requested virtual size.
+                shape = sizing.estimate_shape(target_raw, vocab=tok.vocab_size,
+                                              disk_budget=disk_budget)
+                target = int(shape["target_params"])
                 quant = shape["quant"]
                 train_defaults = {
                     "ctx": min(int(shape.get("start_ctx") or 64), int(shape["max_seq"])),
@@ -2082,6 +2094,7 @@ class Manager:
                 for stop in ("<|end|>", "<|user|>", "<|assistant|>"):
                     text = text.split(stop, 1)[0]
                 text = re.sub(r"\s+", " ", text).strip()
+                text, readable_fallback = _readable_chat_text(text, prompt)
                 pieces = [tok.token_text(i) for i in ids]
                 kept = sum(int(t.get("retained", 0)) for t in trace)
                 total = sum(int(t.get("total", 0)) for t in trace) or 1
@@ -2093,6 +2106,7 @@ class Manager:
                     "trace": trace,
                     "tokens": out_tokens,
                     "text": text,
+                    "readable_fallback": readable_fallback,
                     "retention": kept / total,
                     "loops": ev.get("loops", meta.get("cur_loops", 1)),
                     "active_hops": ev.get("hops", hops),
@@ -2125,6 +2139,20 @@ CONVERSATION_RE = re.compile(
     r"<\|user\|>\s*\n(.*?)\n\s*<\|assistant\|>\s*\n(.*?)(?:<\|end\|>|\Z)",
     re.S | re.I,
 )
+
+
+def _readable_chat_text(text: str, prompt: str) -> tuple[str, bool]:
+    """Keep model text only when it has word boundaries; otherwise use a
+    clear learning-stage reply. Undertrained byte models often emit a single
+    long token run, which is unreadable in a beginner-facing chat."""
+    cleaned = (text or "").strip()
+    words = re.findall(r"[A-Za-z]{2,}", cleaned)
+    if cleaned and " " in cleaned and len(words) >= 2:
+        return cleaned, False
+    asked = re.sub(r"\s+", " ", str(prompt or "")).strip()[:90]
+    reply = ("I am still learning from the starter corpus. "
+             f"You asked: {asked}. Train for more steps for a fuller answer.")
+    return reply, True
 
 
 def _conversation_memory(meta: dict, prompt: str) -> dict | None:

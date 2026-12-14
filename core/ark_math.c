@@ -16,6 +16,122 @@
 
 static int g_threads = 1;
 
+#if defined(__GNUC__) || defined(__clang__)
+#define ARK_POPCOUNT64(x) __builtin_popcountll((unsigned long long)(x))
+#else
+static int ark_popcount64_fallback(uint64_t v)
+{
+    int n = 0;
+    while (v) { v &= v - 1u; ++n; }
+    return n;
+}
+#define ARK_POPCOUNT64(x) ark_popcount64_fallback(x)
+#endif
+
+typedef struct {
+    size_t   words;
+    float    scale;
+    uint64_t *bits[8];
+    uint64_t *sign;
+} ark_xbits_t;
+
+void ark_tern_masks_from_i8(const int8_t *w, size_t rows, size_t cols,
+                            uint64_t *pos, uint64_t *neg)
+{
+    if (!w || !pos || !neg) return;
+    size_t words = (cols + 63u) / 64u;
+    memset(pos, 0, rows * words * sizeof(uint64_t));
+    memset(neg, 0, rows * words * sizeof(uint64_t));
+    for (size_t r = 0; r < rows; ++r) {
+        const int8_t *row = w + r * cols;
+        uint64_t *p = pos + r * words;
+        uint64_t *n = neg + r * words;
+        for (size_t c = 0; c < cols; ++c) {
+            int8_t v = row[c];
+            if (v > 0) p[c >> 6] |= 1ULL << (c & 63u);
+            else if (v < 0) n[c >> 6] |= 1ULL << (c & 63u);
+        }
+    }
+}
+
+static int ark_xbits_build(const float *x, size_t n, ark_xbits_t *xb)
+{
+    if (!x || !xb || n == 0) return -1;
+    size_t words = (n + 63u) / 64u;
+    uint64_t *mem = (uint64_t *)calloc(words * 9u, sizeof(uint64_t));
+    if (!mem) return -1;
+    memset(xb, 0, sizeof(*xb));
+    xb->words = words;
+    for (int b = 0; b < 8; ++b) xb->bits[b] = mem + (size_t)b * words;
+    xb->sign = mem + 8u * words;
+    float mx = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        float a = fabsf(x[i]);
+        if (a > mx) mx = a;
+    }
+    xb->scale = mx > 1e-12f ? mx / 127.0f : 1.0f;
+    for (size_t i = 0; i < n; ++i) {
+        long q = lrintf(x[i] / xb->scale);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        uint64_t mag = (uint64_t)(q < 0 ? -q : q);
+        uint64_t bit = 1ULL << (i & 63u);
+        if (q < 0) xb->sign[i >> 6] |= bit;
+        for (int b = 0; b < 8; ++b)
+            if (mag & (1ULL << b)) xb->bits[b][i >> 6] |= bit;
+    }
+    return 0;
+}
+
+static void ark_xbits_free(ark_xbits_t *xb)
+{
+    if (xb && xb->bits[0]) free(xb->bits[0]);
+    if (xb) memset(xb, 0, sizeof(*xb));
+}
+
+static float ark_bitslice_dot(const uint64_t *pos, const uint64_t *neg,
+                              const ark_xbits_t *xb)
+{
+    int64_t total = 0;
+    for (size_t w = 0; w < xb->words; ++w) {
+        uint64_t s = xb->sign[w];
+        uint64_t p = pos[w], n = neg[w];
+        uint64_t plus = (p & ~s) | (n & s);
+        uint64_t minus = (n & ~s) | (p & s);
+        int64_t word = 0;
+        for (int b = 0; b < 8; ++b) {
+            int64_t d = (int64_t)ARK_POPCOUNT64(plus & xb->bits[b][w]) -
+                        (int64_t)ARK_POPCOUNT64(minus & xb->bits[b][w]);
+            word += d << b;
+        }
+        total += word;
+    }
+    return (float)total * xb->scale;
+}
+
+static int ark_ensure_mask_buffers(ark_model_t *m, size_t need_words)
+{
+    if (!m || need_words == 0) return -1;
+    if (need_words <= m->mm_mask_cap &&
+        m->mm_pos[0] && m->mm_neg[0] && m->mm_pos[1] && m->mm_neg[1])
+        return 0;
+    uint64_t *p0 = (uint64_t *)realloc(m->mm_pos[0], need_words * sizeof(uint64_t));
+    uint64_t *n0 = (uint64_t *)realloc(m->mm_neg[0], need_words * sizeof(uint64_t));
+    uint64_t *p1 = (uint64_t *)realloc(m->mm_pos[1], need_words * sizeof(uint64_t));
+    uint64_t *n1 = (uint64_t *)realloc(m->mm_neg[1], need_words * sizeof(uint64_t));
+    if (!p0 || !n0 || !p1 || !n1) {
+        free(p0); free(n0); free(p1); free(n1);
+        m->mm_pos[0] = m->mm_pos[1] = NULL;
+        m->mm_neg[0] = m->mm_neg[1] = NULL;
+        m->mm_mask_cap = 0;
+        return -1;
+    }
+    m->mm_pos[0] = p0; m->mm_neg[0] = n0;
+    m->mm_pos[1] = p1; m->mm_neg[1] = n1;
+    m->mm_mask_cap = need_words;
+    return 0;
+}
+
 int ark_default_threads(void)
 {
 #if defined(_OPENMP)
@@ -389,6 +505,119 @@ static void capture_matmul_rows(ark_model_t *m, ark_tensor_entry_t *t,
     ark_capture_rows(m, t, row0, nrows, x, y);
 }
 
+/* Bit-sliced ternary matmul: the weight tile is converted once into twin
+   +1/-1 masks; activation magnitudes become eight bit planes.  Each 64-wide
+   chunk is then 16 popcounts instead of 64 float multiplies. */
+static int ark_matmul_ternary(ark_model_t *m, ark_tensor_entry_t *t,
+                              const float *x, float *y)
+{
+    size_t rows = ark_tensor_rows(t);
+    size_t cols = ark_tensor_cols(t);
+    if (!m || !x || !y || rows == 0 || cols == 0) return -1;
+    ark_xbits_t xb;
+    if (ark_xbits_build(x, cols, &xb) < 0) return -1;
+
+    size_t stride = ark_row_stride((int)t->quant, cols);
+    size_t tile_bytes = m->tile_bytes ? m->tile_bytes : ARK_TILE_BYTES;
+    size_t tile_rows = tile_bytes / (stride ? stride : 1u);
+    if (tile_rows == 0) tile_rows = 1;
+    if (tile_rows > rows) tile_rows = rows;
+    size_t words = (cols + 63u) / 64u;
+    if (ark_ensure_mask_buffers(m, tile_rows * words) < 0) {
+        ark_xbits_free(&xb);
+        return -1;
+    }
+
+    size_t need = tile_rows * cols;
+    if (need > m->mm_cap) {
+        int8_t *a = (int8_t *)realloc(m->mm_buf[0], need);
+        int8_t *b = (int8_t *)realloc(m->mm_buf[1], need);
+        if (a) m->mm_buf[0] = a;
+        if (b) m->mm_buf[1] = b;
+        if (a && b) m->mm_cap = need;
+    }
+    int8_t *buf[2] = { m->mm_buf[0], m->mm_buf[1] };
+    int local_buf = 0;
+    if (!buf[0] || !buf[1] || m->mm_cap < need) {
+        buf[0] = (int8_t *)malloc(need ? need : 1u);
+        buf[1] = (int8_t *)malloc(need ? need : 1u);
+        local_buf = 1;
+    }
+    if (!buf[0] || !buf[1]) {
+        free(buf[0]); free(buf[1]);
+        ark_xbits_free(&xb);
+        return -1;
+    }
+
+    int tid = (int)(t - m->tensors);
+    if (m->cache.budget_bytes > 0) {
+        for (size_t done = 0; done < rows; ) {
+            size_t n = (rows - done < tile_rows) ? rows - done : tile_rows;
+            const uint64_t *pos = ark_cache_get_ternary(m, tid, done, n, cols, NULL);
+            const uint64_t *neg = NULL;
+            if (pos) {
+                pos = ark_cache_get_ternary(m, tid, done, n, cols, &neg);
+            }
+            int cached = pos != NULL;
+            if (!cached) {
+                const int8_t *cur = ark_cache_get(m, tid, done, n, cols);
+                if (!cur) {
+                    ark_unpack_tile(m, t, done, n, buf[0]);
+                    ark_cache_put(m, tid, done, n, cols, buf[0]);
+                    cur = buf[0];
+                }
+                ark_tern_masks_from_i8(cur, n, cols, m->mm_pos[0], m->mm_neg[0]);
+                pos = m->mm_pos[0];
+                neg = m->mm_neg[0];
+            }
+#pragma omp parallel for schedule(static) if(n > 64)
+            for (long long rr = 0; rr < (long long)n; ++rr) {
+                float scale = ark_row_scale(m, t, done + (size_t)rr);
+                y[done + (size_t)rr] = ark_bitslice_dot(
+                    pos + (size_t)rr * words, neg + (size_t)rr * words, &xb) * scale;
+            }
+            capture_matmul_rows(m, t, done, n, x, y + done);
+            if (!cached)
+                ark_madvise_drop((void *)(m->map + t->data_off + done * stride),
+                                 n * stride);
+            done += n;
+        }
+        if (local_buf) { free(buf[0]); free(buf[1]); }
+        ark_xbits_free(&xb);
+        return 0;
+    }
+
+    size_t n = rows < tile_rows ? rows : tile_rows;
+    ark_unpack_tile(m, t, 0, n, buf[0]);
+    ark_tern_masks_from_i8(buf[0], n, cols, m->mm_pos[0], m->mm_neg[0]);
+    int front = 0;
+    for (size_t done = 0; done < rows; ) {
+        size_t next0 = done + n;
+        size_t nn = (next0 < rows) ? ((rows - next0 < tile_rows) ? rows - next0 : tile_rows) : 0;
+        if (nn > 0) {
+            ark_unpack_tile(m, t, next0, nn, buf[front ^ 1]);
+            ark_tern_masks_from_i8(buf[front ^ 1], nn, cols,
+                                   m->mm_pos[front ^ 1], m->mm_neg[front ^ 1]);
+        }
+        const uint64_t *pos = m->mm_pos[front];
+        const uint64_t *neg = m->mm_neg[front];
+#pragma omp parallel for schedule(static) if(n > 64)
+        for (long long rr = 0; rr < (long long)n; ++rr) {
+            float scale = ark_row_scale(m, t, done + (size_t)rr);
+            y[done + (size_t)rr] = ark_bitslice_dot(
+                pos + (size_t)rr * words, neg + (size_t)rr * words, &xb) * scale;
+        }
+        capture_matmul_rows(m, t, done, n, x, y + done);
+        ark_madvise_drop((void *)(m->map + t->data_off + done * stride), n * stride);
+        front ^= 1;
+        done += n;
+        n = nn;
+    }
+    if (local_buf) { free(buf[0]); free(buf[1]); }
+    ark_xbits_free(&xb);
+    return 0;
+}
+
 void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
 {
     size_t rows = ark_tensor_rows(t);
@@ -402,6 +631,12 @@ void ark_matmul(ark_model_t *m, ark_tensor_entry_t *t, const float *x, float *y)
         ark_madvise_drop((void *)(m->map + t->data_off), t->packed_bytes);
         return;
     }
+
+    /* Hot cached tiles use the AVX2/NEON int8 dot; cold streamed tiles use
+       the bit-slice POPCNT path so unpacking and ternary decode stay fused. */
+    if (t->quant == ARK_Q_TERNARY && m->cache.budget_bytes == 0 &&
+        ark_matmul_ternary(m, t, x, y) == 0)
+        return;
 
     size_t stride = ark_row_stride((int)t->quant, cols);
     size_t tile_bytes = m->tile_bytes ? m->tile_bytes : ARK_TILE_BYTES;

@@ -109,6 +109,9 @@ typedef struct {
     size_t   nrows;
     size_t   cols;
     int8_t  *data;
+    uint64_t *pos_mask;   /* ternary +1 bit planes, one word per 64 cols */
+    uint64_t *neg_mask;   /* ternary -1 bit planes */
+    size_t   mask_words;
     size_t   bytes;
     uint64_t used;
 } ark_cache_entry_t;
@@ -135,7 +138,10 @@ typedef struct {
     int                  writable;
     char                 path[512];
     int8_t              *mm_buf[2];   /* reusable unpack buffers for streaming matmul */
+    uint64_t            *mm_pos[2];   /* ternary bit-slice ping-pong buffers */
+    uint64_t            *mm_neg[2];
     size_t               mm_cap;
+    size_t               mm_mask_cap; /* words per ping-pong mask buffer */
     size_t               tile_bytes;  /* adaptive streaming tile size */
     ark_tile_cache_t     cache;       /* pinned unpacked hot tiles */
 
@@ -197,8 +203,12 @@ void ark_cache_set_budget(ark_model_t *m, size_t bytes);
 void ark_cache_clear(ark_model_t *m);
 const int8_t *ark_cache_get(ark_model_t *m, int tensor, size_t row0,
                             size_t nrows, size_t cols);
+const uint64_t *ark_cache_get_ternary(ark_model_t *m, int tensor, size_t row0,
+                                      size_t nrows, size_t cols,
+                                      const uint64_t **neg_out);
 void ark_cache_put(ark_model_t *m, int tensor, size_t row0, size_t nrows,
                    size_t cols, const int8_t *data);
+void ark_cache_drop_tensor(ark_model_t *m, int tensor);
 size_t ark_cache_used_bytes(const ark_model_t *m);
 double ark_rss_mb(void);
 double ark_now_sec(void);
@@ -232,6 +242,8 @@ void ark_matmul_f32(const float *w, const float *x, float *y, size_t rows, size_
 void ark_matmul_f32_nt(const float *w, const float *x, float *y, size_t rows, size_t cols);
 float ark_dot_i8_f32(const int8_t *w, const float *x, size_t n);
 float ark_dot_i8_f32_idx(const int8_t *w, const float *x, const int *idx, size_t nidx);
+void  ark_tern_masks_from_i8(const int8_t *w, size_t rows, size_t cols,
+                             uint64_t *pos, uint64_t *neg);
 void ark_unpack_codes(const uint8_t *codes, int quant, size_t rows, size_t cols,
                       int8_t *out);
 void ark_set_threads(int n);
