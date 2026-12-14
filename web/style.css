@@ -323,8 +323,43 @@ a { color: inherit; }
 .tiny-note { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .tiny-note code { color: #c7f7ff; background: #0c1822; padding: 1px 4px; border-radius: 5px; }
 
-.grid-2 { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 16px; }
+.grid-2 { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 16px; align-items: start; }
 .size-card, .scopes-card, .train-card { padding-bottom: 18px; }
+/* Keep the tall scopes picker beside a stacked left rail instead of leaving
+   an empty stretched capacity card under it. */
+#trainWorkspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+  gap: 16px;
+  align-items: start;
+}
+#trainWorkspace > .grid-2 { display: contents; }
+#trainWorkspace .size-card { grid-column: 1; grid-row: 1; }
+#trainWorkspace .scopes-card {
+  grid-column: 2; grid-row: 1 / span 4;
+  align-self: stretch; display: flex; flex-direction: column;
+  min-height: 0; overflow: hidden;
+}
+#trainWorkspace .scopes-card .scope-grid {
+  flex: 1 1 0; max-height: none; min-height: 0; overflow-y: auto;
+}
+#trainWorkspace .disk-card { grid-column: 1; grid-row: 2; }
+#trainWorkspace .storage-card { grid-column: 1; grid-row: 3; }
+#trainWorkspace .hardware-card { grid-column: 1; grid-row: 4; }
+#trainWorkspace .train-card { grid-column: 1 / -1; grid-row: 5; margin-top: 0; }
+@media (max-width: 1080px) {
+  #trainWorkspace { display: block; }
+  #trainWorkspace > .grid-2 { display: grid; grid-template-columns: 1fr; gap: 16px; }
+  #trainWorkspace .scopes-card {
+    grid-column: auto; grid-row: auto;
+    display: block; align-self: auto;
+    min-height: auto; overflow: visible;
+  }
+  #trainWorkspace .scopes-card .scope-grid { max-height: 520px; }
+  #trainWorkspace .disk-card, #trainWorkspace .storage-card,
+  #trainWorkspace .hardware-card, #trainWorkspace .train-card { margin-top: 16px; }
+}
+
 
 .size-hero {
   display: flex; align-items: baseline; gap: 9px;
