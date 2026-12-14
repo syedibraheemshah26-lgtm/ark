@@ -187,6 +187,12 @@
             <span class="hint" id="hwLiveLabel">live</span>
           </div>
           <label class="online-check"><input type="checkbox" id="safeModeToggle" checked> Default Safe Mode (~150 MB RAM)</label>
+          <div class="hw-row">
+            <div><label for="modelThreads">Compute threads <output id="modelThreadsOut">Auto · 2</output></label>
+              <input type="range" id="modelThreads" min="1" max="8" step="1" value="2">
+            </div>
+            <div class="hw-value"><span>Live CPU workers</span><b id="modelThreadsVal">—</b></div>
+          </div>
           <label class="online-check"><input type="checkbox" id="waveToggle" checked> Brain Sync Pulse: Auto (coordinates all layers)</label>
           <details class="advanced-box compact-advanced">
             <summary>Expert pulse timing <span>Auto is recommended</span></summary>

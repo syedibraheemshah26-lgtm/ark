@@ -439,6 +439,8 @@ int ark_cmd_train(int argc, char **argv)
     ark_ef_reset();
     ark_wave_reset();
     ark_wave_configure(wave_enabled, wave_hz);
+    ark_train_set_control(pause_flag, stop_flag);
+    ark_train_set_threads_cfg(threads_cfg);
 
     int max_ctx = (int)m.hdr.max_seq;
     if (max_ctx < T) max_ctx = T;
@@ -522,8 +524,10 @@ int ark_cmd_train(int argc, char **argv)
                flag and the same process continues at the next token step. */
             while (file_exists(pause_flag) && !g_stop &&
                    !file_exists(stop_flag)) ark_usleep(25000);
-            if (g_stop || file_exists(stop_flag)) { g_stop = 1; break; }
+            if (g_stop || file_exists(stop_flag)) { g_stop = 1; paused = 0; break; }
             paused = 0;
+            ark_train_clear_control();
+            last = ark_now_sec();
             printf("{\"event\":\"resumed\",\"steps\":%" PRIu64
                    ",\"tokens\":%" PRIu64 "}\n",
                    m.hdr.train_steps, m.hdr.train_tokens);
@@ -589,6 +593,37 @@ int ark_cmd_train(int argc, char **argv)
                                         lr, seed, gstep, &kl, &ret,
                                         &active_tile, &local_loss, &hot_pct,
                                         &used_threads);
+        int ctl = ark_train_interrupted();
+        if (ctl) {
+            /* Do not commit a partially accumulated step.  Persist the last
+               complete header, drop no locks (none are held), and wait in a
+               lock-free sleep loop until Resume removes the flag. */
+            ark_model_flush(&m);
+            if (ctl == 2) { g_stop = 1; break; }
+            paused = 1;
+            printf("{\"event\":\"paused\",\"steps\":%" PRIu64
+                   ",\"tokens\":%" PRIu64 ",\"loss\":%.5f,\"elapsed\":%.2f"
+                   ",\"loops\":%d,\"ctx\":%d,\"ram_mb\":%.1f}\n",
+                   m.hdr.train_steps, m.hdr.train_tokens, (double)last_loss,
+                   ark_now_sec() - t0, loops, T, ark_rss_mb());
+            fflush(stdout);
+            while (file_exists(pause_flag) && !g_stop &&
+                   !file_exists(stop_flag)) ark_usleep(25000);
+            if (g_stop || file_exists(stop_flag)) {
+                g_stop = 1;
+                paused = 0;
+                break;
+            }
+            paused = 0;
+            ark_train_clear_control();
+            last = ark_now_sec();
+            printf("{\"event\":\"resumed\",\"steps\":%" PRIu64
+                   ",\"tokens\":%" PRIu64 "}\n",
+                   m.hdr.train_steps, m.hdr.train_tokens);
+            fflush(stdout);
+            step--;  /* retry the interrupted step from its committed state */
+            continue;
+        }
         if (!isfinite(loss)) loss = 999.0f;
 
         m.hdr.train_steps = gstep;

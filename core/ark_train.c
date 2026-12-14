@@ -1,6 +1,94 @@
 #include "ark_core.h"
 
 #include <float.h>
+#if defined(_WIN32)
+#include <io.h>
+#define ark_access _access
+#ifndef F_OK
+#define F_OK 0
+#endif
+#else
+#include <unistd.h>
+#endif
+
+/* Cooperative control flags.  The worker checks these inside token and layer
+   loops, not only between steps, so Pause/Stop never waits for a long tile. */
+static char g_pause_path[512];
+static char g_stop_path[512];
+static char g_threads_path[512];
+static int g_control_state;      /* 0 run, 1 pause, 2 stop */
+static unsigned g_poll_calls;
+static double g_control_last;
+static double g_threads_last;
+
+void ark_train_set_control(const char *pause_path, const char *stop_path)
+{
+    g_pause_path[0] = '\0';
+    g_stop_path[0] = '\0';
+    g_threads_path[0] = '\0';
+    if (pause_path && *pause_path) {
+        strncpy(g_pause_path, pause_path, sizeof(g_pause_path) - 1);
+        g_pause_path[sizeof(g_pause_path) - 1] = '\0';
+    }
+    if (stop_path && *stop_path) {
+        strncpy(g_stop_path, stop_path, sizeof(g_stop_path) - 1);
+        g_stop_path[sizeof(g_stop_path) - 1] = '\0';
+    }
+    g_control_state = 0;
+    g_control_last = 0.0;
+    g_threads_last = 0.0;
+}
+
+void ark_train_set_threads_cfg(const char *path)
+{
+    g_threads_path[0] = '\0';
+    if (path && *path) {
+        strncpy(g_threads_path, path, sizeof(g_threads_path) - 1);
+        g_threads_path[sizeof(g_threads_path) - 1] = '\0';
+    }
+    g_threads_last = 0.0;
+}
+
+void ark_train_clear_control(void)
+{
+    g_control_state = 0;
+    g_poll_calls = 0;
+    g_control_last = 0.0;
+}
+
+int ark_train_interrupted(void)
+{
+    return g_control_state;
+}
+
+int ark_train_poll(void)
+{
+    if (g_control_state) return g_control_state;
+    /* Polling every layer is cheap, but a filesystem/clock check on every
+       call costs ~5% of a 50M step.  Thirty-two calls covers at most a few
+       tokens and still keeps Pause below 100 ms on a 2B model. */
+    if (++g_poll_calls < 32) return 0;
+    g_poll_calls = 0;
+    double now = ark_now_sec();
+    g_control_last = now;
+    if (g_stop_path[0] && access(g_stop_path, F_OK) == 0) {
+        g_control_state = 2;
+    } else if (g_pause_path[0] && access(g_pause_path, F_OK) == 0) {
+        g_control_state = 1;
+    }
+    if (!g_control_state && g_threads_path[0] &&
+        (g_threads_last <= 0.0 || now - g_threads_last > 0.10)) {
+        g_threads_last = now;
+        FILE *tf = fopen(g_threads_path, "r");
+        if (tf) {
+            int nt = 0;
+            if (fscanf(tf, "%d", &nt) == 1 && nt > 0 &&
+                nt != ark_get_threads()) ark_set_threads(nt);
+            fclose(tf);
+        }
+    }
+    return g_control_state;
+}
 
 /* ------------------------------------------------------------------ */
 /* Allocation                                                          */
@@ -495,6 +583,7 @@ static void ark_block(ark_model_t *m, ark_fwd_t *f, int k, int l, int pos, int *
 int ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos)
 {
     if (!m || !f) return -1;
+    if (ark_train_poll()) return -3;
     if (token < 0 || token >= f->vocab) token = 0;
     ark_tensor_entry_t *t_emb = ark_tensor_find(m, "tok_emb");
     ark_tensor_entry_t *t_lm = ark_tensor_find(m, "lm_head");
@@ -521,6 +610,7 @@ int ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos)
     int active = 1;
     int k = 0;
     for (int hop = 0; hop < f->active_hops && active; ++hop) {
+        if (ark_train_poll()) return -3;
         f->cur_hop = hop;
         int slot = k % (f->step_cap > 0 ? f->step_cap : 1);
         const float *se = (const float *)(const void *)(m->map + t_se->data_off) +
@@ -539,6 +629,7 @@ int ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos)
         }
 
         for (int l = 0; l < f->L; ++l) {
+            if (ark_train_poll()) return -3;
             ark_block(m, f, k, l, pos, &active);
             if (!active) break;
         }
@@ -677,6 +768,7 @@ float ark_forward_loss(ark_model_t *m, ark_fwd_t *f, const int32_t *tokens,
     f->entries_total = 0;
 
     for (int b = 0; b < B; ++b) {
+        if (ark_train_poll()) return -1.0f;
         long long rt = f->retained_total;
         long long et = f->entries_total;
         ark_fwd_reset(f, K, T, f->kl_on);
@@ -689,8 +781,10 @@ float ark_forward_loss(ark_model_t *m, ark_fwd_t *f, const int32_t *tokens,
         }
 
         for (int t = 0; t < T - 1; ++t) {
-            if (ark_fwd_step(m, f, tokens[(size_t)b * T + (size_t)t], t) < 0)
-                continue;
+            if (ark_train_poll()) return -1.0f;
+            int frc = ark_fwd_step(m, f, tokens[(size_t)b * T + (size_t)t], t);
+            if (frc == -3 || ark_train_interrupted()) return -1.0f;
+            if (frc < 0) continue;
             int tgt = tokens[(size_t)b * T + (size_t)t + 1];
             if (tgt < 0 || tgt >= f->vocab) continue;
             float mx = -1e30f;
@@ -731,6 +825,7 @@ static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
                                  float *local_loss_out)
 {
     if (!m || !f || !tiles || tiles->n == 0 || B < 1 || T < 2) return -1;
+    if (ark_train_poll()) return -1;
     (void)tokens;
     int chosen = -1;
     for (size_t attempt = 0; attempt < tiles->n; ++attempt) {
@@ -753,8 +848,13 @@ static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
 
     ark_capture_begin(m, ref->tensor, ref->row_start, rows, cols);
     ark_fwd_reset(f, f->K, f->ctx, 0);
-    for (int i = 0; i < 2 && i < T; ++i)
-        (void)ark_fwd_step(m, f, tokens[i], i);
+    for (int i = 0; i < 2 && i < T; ++i) {
+        int frc = ark_fwd_step(m, f, tokens[i], i);
+        if (frc == -3 || ark_train_interrupted()) {
+            ark_capture_clear(m);
+            return -1;
+        }
+    }
     if (!m->cap_has_x || !m->cap_has_y) {
         ark_capture_clear(m);
         return -1;
@@ -776,6 +876,11 @@ static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
         if (!w) { free(e_next); ark_capture_clear(m); return -1; }
         float *base = w + (size_t)ref->row_start * cols;
         for (size_t r = 0; r < rows; ++r) {
+            if ((r & 15u) == 0 && ark_train_poll()) {
+                free(e_next);
+                ark_capture_clear(m);
+                return -1;
+            }
             float *row = base + r * cols;
             float pred = 0.0f;
             for (size_t c = 0; c < cols; ++c) pred += row[c] * m->cap_x[c];
@@ -798,6 +903,11 @@ static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
         }
         ark_unpack_tile(m, t, ref->row_start, rows, wi);
         for (size_t r = 0; r < rows; ++r) {
+            if ((r & 15u) == 0 && ark_train_poll()) {
+                free(wi); free(grad); free(e_next);
+                ark_capture_clear(m);
+                return -1;
+            }
             float sc = ark_row_scale(m, t, ref->row_start + r);
             int8_t *row = wi + r * cols;
             float pred = ark_dot_i8_f32(row, m->cap_x, cols) * sc;
@@ -842,6 +952,7 @@ static int local_router_update(ark_model_t *m, ark_fwd_t *f,
     float *b = ark_tensor_f32(m, tb);
     if (!w || !b) return -1;
     for (int g = 0; g < KH; ++g) {
+        if (ark_train_poll()) return -1;
         float rp = ark_sigmoidf(ark_dot(w + (size_t)g * (size_t)d, f->h,
                                         (size_t)d) + b[g]);
         float err = rp - target;
@@ -1150,6 +1261,7 @@ int ark_wave_jolt(ark_model_t *m, ark_tile_list_t *tiles,
     (void)step;
     if (!m || !tiles || tiles->n == 0 || g_wave_d < 1 || !g_wave_delta)
         return 0;
+    if (ark_train_poll()) return 0;
     if (g_wave_owner && g_wave_owner != m) wave_free_arrays();
     g_wave_owner = m;
     if (!g_wave_bins || !g_wave_free || !g_wave_nudge || !g_wave_adj)
@@ -1187,6 +1299,7 @@ int ark_wave_jolt(ark_model_t *m, ark_tile_list_t *tiles,
     uint64_t flips = 0;
     /* Forward Nudged Wave: Tile_1 -> Tile_last. */
     for (int i = 0; i < cn; ++i) {
+        if (ark_train_poll()) return updated;
         const float *sum = wave_summary_for(chain[i].tensor, chain[i].row_start);
         if (!sum) sum = g_wave_bins;
         for (size_t k = 0; k < (size_t)ARK_WAVE_BINS * (size_t)d; ++k)
@@ -1213,6 +1326,7 @@ int ark_wave_jolt(ark_model_t *m, ark_tile_list_t *tiles,
             g_wave_adj[(size_t)b * (size_t)d + (size_t)c] =
                 g_wave_delta[c] * (0.85f + 0.15f * (float)b);
     for (int i = cn - 1; i >= 0; --i) {
+        if (ark_train_poll()) return updated;
         const float *sum = wave_summary_for(chain[i].tensor, chain[i].row_start);
         if (!sum) sum = g_wave_bins;
         for (size_t k = 0; k < (size_t)ARK_WAVE_BINS * (size_t)d; ++k)
@@ -1248,6 +1362,7 @@ int ark_wave_tick(ark_model_t *m, ark_tile_list_t *tiles,
                   uint64_t step, float lr)
 {
     if (!g_wave.enabled) return 0;
+    if (ark_train_poll()) return 0;
     double now = ark_now_sec();
     if (g_wave.last_time <= 0.0) g_wave.last_time = now;
     if (now - g_wave.last_time < g_wave.interval) return 0;
@@ -1263,6 +1378,7 @@ typedef struct {
     int      ready;
     const ark_model_t *owner;
     int      d;
+    int      pdim;      /* 256 when d_model > 384, else d */
     int      vocab;
     int      seen;
     int      solves;
@@ -1281,6 +1397,34 @@ typedef struct {
 
 static ark_rls_t g_rls;
 
+/* Fixed, deterministic folding projection.  For d > 384 we solve a 256x256
+   correlation instead of a multi-thousand-square one.  Features in each
+   residue class are summed and scaled so the linear readout stays unbiased. */
+static int rls_proj_dim(int d)
+{
+    return d > 384 ? 256 : d;
+}
+
+static int rls_group_count(int d, int p, int idx)
+{
+    return (d - idx + p - 1) / p;
+}
+
+static void rls_project_feat(const float *in, int d, int p, float *out)
+{
+    if (!in || !out || d < 1 || p < 1) return;
+    if (p >= d) {
+        memcpy(out, in, (size_t)d * sizeof(float));
+        return;
+    }
+    for (int i = 0; i < p; ++i) {
+        float sum = 0.0f;
+        for (int c = i; c < d; c += p) sum += in[c];
+        int cnt = rls_group_count(d, p, i);
+        out[i] = sum / sqrtf((float)(cnt > 0 ? cnt : 1));
+    }
+}
+
 static void wave_apply_head_residual(ark_model_t *m);
 
 /* Turn the readout residual into a d_model global error pulse:
@@ -1290,14 +1434,15 @@ static void wave_delta_from_head(ark_model_t *m, ark_fwd_t *f,
 {
     (void)m;
     if (!g_wave.enabled || !f || !feat || !g_rls.X) return;
-    int d = g_rls.d, V = g_rls.vocab;
-    if (d < 1 || V < 1 || tgt < 0 || tgt >= V || f->d != d) return;
+    int p = g_rls.pdim, V = g_rls.vocab;
+    if (p < 1 || V < 1 || tgt < 0 || tgt >= V) return;
     float *logits = (float *)malloc((size_t)V * sizeof(float));
-    float *delta = (float *)calloc((size_t)d, sizeof(float));
+    float *delta = (float *)calloc((size_t)p, sizeof(float));
     if (!logits || !delta) { free(logits); free(delta); return; }
     for (int v = 0; v < V; ++v) {
+        if ((v & 15) == 0 && ark_train_poll()) { free(logits); free(delta); return; }
         float acc = 0.0f;
-        for (int c = 0; c < d; ++c)
+        for (int c = 0; c < p; ++c)
             acc += g_rls.X[(size_t)c * V + v] * feat[c];
         logits[v] = acc;
     }
@@ -1307,32 +1452,32 @@ static void wave_delta_from_head(ark_model_t *m, ark_fwd_t *f,
     for (int v = 0; v < V; ++v) se += exp((double)logits[v] - (double)mx);
     double inv = se > 1e-30 ? 1.0 / se : 0.0;
     for (int v = 0; v < V; ++v) {
-        float p = (float)(exp((double)logits[v] - (double)mx) * inv);
-        if (v == tgt) p -= 1.0f;
-        for (int c = 0; c < d; ++c)
-            delta[c] += p * g_rls.X[(size_t)c * V + v];
+        float pr = (float)(exp((double)logits[v] - (double)mx) * inv);
+        if (v == tgt) pr -= 1.0f;
+        for (int c = 0; c < p; ++c)
+            delta[c] += pr * g_rls.X[(size_t)c * V + v];
     }
     float norm = 0.0f;
-    for (int c = 0; c < d; ++c) {
+    for (int c = 0; c < p; ++c) {
         float a = fabsf(delta[c]);
         if (a > norm) norm = a;
     }
     if (norm > 1e-12f)
-        for (int c = 0; c < d; ++c) delta[c] /= norm;
-    ark_wave_set_delta(delta, d);
+        for (int c = 0; c < p; ++c) delta[c] /= norm;
+    ark_wave_set_delta(delta, p);
     if (!g_wave_resid || g_wave_vocab != V) {
         free(g_wave_resid);
         free(g_wave_feat);
         g_wave_resid = (float *)calloc((size_t)V, sizeof(float));
-        g_wave_feat = (float *)calloc((size_t)d, sizeof(float));
+        g_wave_feat = (float *)calloc((size_t)p, sizeof(float));
         g_wave_vocab = V;
     }
     if (g_wave_resid && g_wave_feat) {
         for (int v = 0; v < V; ++v) {
-            float p = (float)(exp((double)logits[v] - (double)mx) * inv);
-            g_wave_resid[v] = p - (v == tgt ? 1.0f : 0.0f);
+            float pr = (float)(exp((double)logits[v] - (double)mx) * inv);
+            g_wave_resid[v] = pr - (v == tgt ? 1.0f : 0.0f);
         }
-        memcpy(g_wave_feat, feat, (size_t)d * sizeof(float));
+        memcpy(g_wave_feat, feat, (size_t)p * sizeof(float));
         wave_apply_head_residual(m);
     }
     free(logits);
@@ -1345,7 +1490,7 @@ static void wave_apply_head_residual(ark_model_t *m)
 {
     if (!g_wave.enabled || !g_rls.X || !g_wave_resid || !g_wave_feat)
         return;
-    int d = g_rls.d, V = g_rls.vocab;
+    int d = g_rls.pdim, V = g_rls.vocab;
     if (d < 1 || V != g_wave_vocab) return;
     float hlr = m && m->hdr.lr > 0.0f ? m->hdr.lr * 5.0f : 0.05f;
     if (hlr < 0.002f) hlr = 0.002f;
@@ -1357,6 +1502,7 @@ static void wave_apply_head_residual(ark_model_t *m)
     float fscale = (float)(hlr / (fnorm > 1e-6 ? fnorm : 1e-6));
     double hd = 0.0;
     for (int c = 0; c < d; ++c) {
+        if ((c & 15) == 0 && ark_train_poll()) return;
         float fc = g_wave_feat[c] * fscale;
         if (fabsf(fc) < 1e-12f) continue;
         for (int v = 0; v < V; ++v) {
@@ -1386,13 +1532,14 @@ static void rls_free(void)
 static int rls_reset(int d, int vocab)
 {
     rls_free();
-    if (d < 1 || vocab < 1 || d > 768 || vocab > 8192) return -1;
-    size_t dd = (size_t)d * (size_t)d;
-    size_t dv = (size_t)d * (size_t)vocab;
-    g_rls.A = (float *)calloc(dd ? dd : 1u, sizeof(float));
-    g_rls.B = (float *)calloc(dv ? dv : 1u, sizeof(float));
-    g_rls.L = (double *)calloc(dd ? dd : 1u, sizeof(double));
-    g_rls.X = (float *)calloc(dv ? dv : 1u, sizeof(float));
+    if (d < 1 || vocab < 1 || d > 16384 || vocab > 8192) return -1;
+    int p = rls_proj_dim(d);
+    size_t pp = (size_t)p * (size_t)p;
+    size_t pv = (size_t)p * (size_t)vocab;
+    g_rls.A = (float *)calloc(pp ? pp : 1u, sizeof(float));
+    g_rls.B = (float *)calloc(pv ? pv : 1u, sizeof(float));
+    g_rls.L = (double *)calloc(pp ? pp : 1u, sizeof(double));
+    g_rls.X = (float *)calloc(pv ? pv : 1u, sizeof(float));
     g_rls.cue_cols = vocab <= d ? vocab : d;
     g_rls.counts = (uint32_t *)calloc((size_t)g_rls.cue_cols * (size_t)vocab,
                                      sizeof(uint32_t));
@@ -1404,6 +1551,7 @@ static int rls_reset(int d, int vocab)
         return -1;
     }
     g_rls.d = d;
+    g_rls.pdim = p;
     g_rls.vocab = vocab;
     g_rls.ready = 1;
     return 0;
@@ -1413,62 +1561,73 @@ static int rls_reset(int d, int vocab)
    regularized in the workspace, leaving the running correlation intact. */
 static int rls_solve_head(ark_model_t *m)
 {
-    int d = g_rls.d, V = g_rls.vocab;
-    if (d <= 0 || V <= 0 || !g_rls.A || !g_rls.B || !g_rls.L) return -1;
+    int d = g_rls.d, p = g_rls.pdim, V = g_rls.vocab;
+    if (d <= 0 || p <= 0 || V <= 0 || !g_rls.A || !g_rls.B || !g_rls.L) return -1;
+    if (ark_train_poll()) return -1;
     double trace = 0.0;
-    for (int i = 0; i < d; ++i) trace += (double)g_rls.A[(size_t)i * d + i];
-    double ridge = (trace / (double)d) * 1e-3 + 1e-5;
-    double diag_scale = trace / (double)d;
+    for (int i = 0; i < p; ++i) trace += (double)g_rls.A[(size_t)i * p + i];
+    double ridge = (trace / (double)p) * 1e-3 + 1e-5;
+    double diag_scale = trace / (double)p;
     if (diag_scale < 1e-3) ridge = 1e-3;
 
-    for (int i = 0; i < d; ++i) {
-        for (int j = 0; j < d; ++j)
-            g_rls.L[(size_t)i * d + j] = (double)g_rls.A[(size_t)i * d + j];
-        g_rls.L[(size_t)i * d + i] += ridge;
+    for (int i = 0; i < p; ++i) {
+        for (int j = 0; j < p; ++j)
+            g_rls.L[(size_t)i * p + j] = (double)g_rls.A[(size_t)i * p + j];
+        g_rls.L[(size_t)i * p + i] += ridge;
     }
-    /* Lower Cholesky factorization. */
-    for (int i = 0; i < d; ++i) {
+    /* Lower Cholesky factorization in the projected subspace. */
+    for (int i = 0; i < p; ++i) {
+        if ((i & 15) == 0 && ark_train_poll()) return -1;
         for (int j = 0; j <= i; ++j) {
-            double sum = g_rls.L[(size_t)i * d + j];
+            double sum = g_rls.L[(size_t)i * p + j];
             for (int k = 0; k < j; ++k)
-                sum -= g_rls.L[(size_t)i * d + k] * g_rls.L[(size_t)j * d + k];
+                sum -= g_rls.L[(size_t)i * p + k] * g_rls.L[(size_t)j * p + k];
             if (i == j) {
                 if (sum <= 1e-12) sum = 1e-12;
-                g_rls.L[(size_t)i * d + i] = sqrt(sum);
+                g_rls.L[(size_t)i * p + i] = sqrt(sum);
             } else {
-                g_rls.L[(size_t)i * d + j] = sum / g_rls.L[(size_t)j * d + j];
+                g_rls.L[(size_t)i * p + j] = sum / g_rls.L[(size_t)j * p + j];
             }
         }
-        for (int j = i + 1; j < d; ++j) g_rls.L[(size_t)i * d + j] = 0.0;
+        for (int j = i + 1; j < p; ++j) g_rls.L[(size_t)i * p + j] = 0.0;
     }
 
-    double *y = (double *)malloc((size_t)d * sizeof(double));
+    double *y = (double *)malloc((size_t)p * sizeof(double));
     if (!y) return -1;
     for (int r = 0; r < V; ++r) {
+        if ((r & 31) == 0 && ark_train_poll()) { free(y); return -1; }
         /* Forward substitution: L y = B[:,r]. */
-        for (int i = 0; i < d; ++i) {
+        for (int i = 0; i < p; ++i) {
             double sum = (double)g_rls.B[(size_t)i * V + r];
             for (int k = 0; k < i; ++k)
-                sum -= g_rls.L[(size_t)i * d + k] * y[k];
-            y[i] = sum / g_rls.L[(size_t)i * d + i];
+                sum -= g_rls.L[(size_t)i * p + k] * y[k];
+            y[i] = sum / g_rls.L[(size_t)i * p + i];
         }
         /* Back substitution: L^T x = y. */
-        for (int i = d - 1; i >= 0; --i) {
+        for (int i = p - 1; i >= 0; --i) {
             double sum = y[i];
-            for (int k = i + 1; k < d; ++k)
-                sum -= g_rls.L[(size_t)k * d + i] * g_rls.X[(size_t)k * V + r];
-            g_rls.X[(size_t)i * V + r] = (float)(sum / g_rls.L[(size_t)i * d + i]);
+            for (int k = i + 1; k < p; ++k)
+                sum -= g_rls.L[(size_t)k * p + i] * g_rls.X[(size_t)k * V + r];
+            g_rls.X[(size_t)i * V + r] = (float)(sum / g_rls.L[(size_t)i * p + i]);
         }
     }
     free(y);
 
     ark_tensor_entry_t *t_lm = ark_tensor_find(m, "lm_head");
     if (!t_lm) return -1;
+    float invs[256];
+    for (int i = 0; i < p && i < 256; ++i) {
+        int cnt = rls_group_count(d, p, i);
+        invs[i] = 1.0f / sqrtf((float)(cnt > 0 ? cnt : 1));
+    }
     float *head = t_lm->quant == ARK_Q_FP32 ? ark_tensor_f32(m, t_lm) : NULL;
     if (head) {
         for (int r = 0; r < V; ++r)
-            for (int c = 0; c < d; ++c)
-                head[(size_t)r * d + c] = g_rls.X[(size_t)c * V + r];
+            for (int c = 0; c < d; ++c) {
+                int pi = c % p;
+                head[(size_t)r * d + c] =
+                    g_rls.X[(size_t)pi * V + r] * (p < d ? invs[pi] : 1.0f);
+            }
         /* A smoothed conditional bigram is the exact closed-form zero-order
            solution for the n-gram cue bank.  It gives immediate real spelling
            and turn structure, then the RLS correlations refine the same head. */
@@ -1492,7 +1651,10 @@ static int rls_solve_head(ark_model_t *m)
     for (int r = 0; r < V; ++r) {
         float mx = 1e-6f;
         for (int c = 0; c < d; ++c) {
-            float a = fabsf(g_rls.X[(size_t)c * V + r]);
+            int pi = c % p;
+            float val = g_rls.X[(size_t)pi * V + r] *
+                        (p < d ? invs[pi] : 1.0f);
+            float a = fabsf(val);
             if (a > mx) mx = a;
         }
         float scale = t_lm->quant == ARK_Q_INT4 ? mx / 7.0f : mx;
@@ -1500,7 +1662,9 @@ static int rls_solve_head(ark_model_t *m)
         uint8_t *row = m->map + t_lm->data_off + (size_t)r * stride;
         memset(row, 0, stride);
         for (int c = 0; c < d; ++c) {
-            float v = g_rls.X[(size_t)c * V + r] / scale;
+            int pi = c % p;
+            float v = (g_rls.X[(size_t)pi * V + r] *
+                       (p < d ? invs[pi] : 1.0f)) / scale;
             int code = (int)lrintf(v);
             int lo = ark_code_min((int)t_lm->quant);
             int hi = ark_code_max((int)t_lm->quant);
@@ -1518,7 +1682,7 @@ static int rls_solve_head(ark_model_t *m)
 static int rls_can_train(const ark_model_t *m, const ark_fwd_t *f)
 {
     if (!m || !f) return 0;
-    if (f->d < 1 || f->vocab < 2 || f->d > 768 || f->vocab > 8192) return 0;
+    if (f->d < 1 || f->vocab < 2 || f->d > 16384 || f->vocab > 8192) return 0;
     ark_tensor_entry_t *t_lm = ark_tensor_find((ark_model_t *)m, "lm_head");
     return t_lm && (t_lm->quant == ARK_Q_FP32 ||
                     t_lm->quant == ARK_Q_TERNARY ||
@@ -1531,21 +1695,18 @@ static float rls_eval_stored(ark_model_t *m, ark_fwd_t *f,
                              const float *feats, const int32_t *tgts, int n)
 {
     if (!m || !f || !feats || !tgts || n <= 0) return -1.0f;
-    ark_tensor_entry_t *t_lm = ark_tensor_find(m, "lm_head");
-    if (!t_lm) return -1.0f;
-    const int d = f->d, V = f->vocab;
+    if (!g_rls.X) return -1.0f;
+    const int p = g_rls.pdim, V = g_rls.vocab;
+    if (p < 1 || V < 1 || !f->logits) return -1.0f;
     double ce = 0.0;
     for (int i = 0; i < n; ++i) {
-        const float *feat = feats + (size_t)i * (size_t)d;
-        if (g_rls.X && g_rls.d == d && g_rls.vocab == V) {
-            for (int r = 0; r < V; ++r) {
-                float acc = 0.0f;
-                for (int c = 0; c < d; ++c)
-                    acc += g_rls.X[(size_t)c * V + r] * feat[c];
-                f->logits[r] = acc;
-            }
-        } else {
-            ark_matmul(m, t_lm, feat, f->logits);
+        if (ark_train_poll()) return -1.0f;
+        const float *feat = feats + (size_t)i * (size_t)p;
+        for (int r = 0; r < V; ++r) {
+            float acc = 0.0f;
+            for (int c = 0; c < p; ++c)
+                acc += g_rls.X[(size_t)c * V + r] * feat[c];
+            f->logits[r] = acc;
         }
         int tgt = tgts[i];
         if (tgt < 0 || tgt >= V) continue;
@@ -1573,40 +1734,46 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
         if (rls_reset(f->d, f->vocab) < 0) return -1.0f;
         g_rls.owner = m;
     }
-    const int d = f->d, V = f->vocab;
+    if (ark_train_poll()) return -1.0f;
+    const int d = f->d, p = g_rls.pdim, V = f->vocab;
     const float rho = 1.0f;
 
     if (rho != 1.0f) {
-        size_t dd = (size_t)d * (size_t)d;
-        size_t dv = (size_t)d * (size_t)V;
-        for (size_t i = 0; i < dd; ++i) g_rls.A[i] *= rho;
-        for (size_t i = 0; i < dv; ++i) g_rls.B[i] *= rho;
+        size_t pp = (size_t)p * (size_t)p;
+        size_t pv = (size_t)p * (size_t)V;
+        for (size_t i = 0; i < pp; ++i) g_rls.A[i] *= rho;
+        for (size_t i = 0; i < pv; ++i) g_rls.B[i] *= rho;
     }
 
     f->retained_total = 0;
     f->entries_total = 0;
     float *feat = (float *)malloc((size_t)d * sizeof(float));
+    float *proj = (float *)malloc((size_t)p * sizeof(float));
     size_t feat_cap = (size_t)B * (size_t)(T > 1 ? T - 1 : 1);
-    float *feat_store = (float *)malloc(feat_cap * (size_t)d * sizeof(float));
+    float *feat_store = (float *)malloc(feat_cap * (size_t)p * sizeof(float));
     int32_t *tgt_store = (int32_t *)malloc(feat_cap * sizeof(int32_t));
-    if (!feat || !feat_store || !tgt_store) {
-        free(feat); free(feat_store); free(tgt_store);
+    if (!feat || !proj || !feat_store || !tgt_store) {
+        free(feat); free(proj); free(feat_store); free(tgt_store);
         return -1.0f;
     }
     int collected = 0;
     double pass_ce = 0.0;
     long pass_count = 0;
     for (int b = 0; b < B; ++b) {
+        if (ark_train_poll()) break;
         ark_fwd_reset(f, K, T, 0);
         for (int t = 0; t < T - 1; ++t) {
-            if (ark_fwd_step(m, f, tokens[(size_t)b * T + (size_t)t], t) < 0)
-                continue;
+            if (ark_train_poll()) break;
+            int frc = ark_fwd_step(m, f, tokens[(size_t)b * T + (size_t)t], t);
+            if (frc == -3 || ark_train_interrupted()) break;
+            if (frc < 0) continue;
             memcpy(feat, f->tmp, (size_t)d * sizeof(float));
+            rls_project_feat(feat, d, p, proj);
             int tgt = tokens[(size_t)b * T + (size_t)t + 1];
             if (tgt < 0 || tgt >= V) continue;
             if ((size_t)collected < feat_cap) {
-                memcpy(feat_store + (size_t)collected * (size_t)d,
-                       feat, (size_t)d * sizeof(float));
+                memcpy(feat_store + (size_t)collected * (size_t)p,
+                       proj, (size_t)p * sizeof(float));
                 tgt_store[collected] = tgt;
             }
             if (g_rls.counts && g_rls.row_count) {
@@ -1617,16 +1784,17 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
                     g_rls.row_count[cue]++;
                 }
             }
-            for (int i = 0; i < d; ++i) {
-                float fi = feat[i];
-                float *row = g_rls.A + (size_t)i * d;
+            for (int i = 0; i < p; ++i) {
+                float fi = proj[i];
+                float *row = g_rls.A + (size_t)i * p;
                 for (int j = 0; j <= i; ++j) {
-                    float add = fi * feat[j];
+                    float add = fi * proj[j];
                     row[j] += add;
-                    if (j != i) g_rls.A[(size_t)j * d + i] += add;
+                    if (j != i) g_rls.A[(size_t)j * p + i] += add;
                 }
                 g_rls.B[(size_t)i * V + tgt] += fi;
             }
+            if (ark_train_interrupted()) break;
             float mx = -1e30f;
             for (int i = 0; i < V; ++i)
                 if (f->logits[i] > mx) mx = f->logits[i];
@@ -1639,20 +1807,22 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
             f->entries_total += f->step_total;
             collected++;
         }
+        if (ark_train_interrupted()) break;
     }
-    ark_wave_set_sequence(feat_store, collected, f->d, T);
     free(feat);
-    if (collected == 0) {
+    free(proj);
+    if (ark_train_interrupted() || collected == 0) {
         free(feat_store); free(tgt_store);
         return -1.0f;
     }
+    ark_wave_set_sequence(feat_store, collected, p, T);
     if (!g_rls.probe_feat) {
         int pn = collected < 32 ? collected : 32;
-        g_rls.probe_feat = (float *)malloc((size_t)pn * (size_t)d * sizeof(float));
+        g_rls.probe_feat = (float *)malloc((size_t)pn * (size_t)p * sizeof(float));
         g_rls.probe_tgt = (int32_t *)malloc((size_t)pn * sizeof(int32_t));
         if (g_rls.probe_feat && g_rls.probe_tgt) {
             memcpy(g_rls.probe_feat, feat_store,
-                   (size_t)pn * (size_t)d * sizeof(float));
+                   (size_t)pn * (size_t)p * sizeof(float));
             memcpy(g_rls.probe_tgt, tgt_store, (size_t)pn * sizeof(int32_t));
             g_rls.probe_n = pn;
         } else {
@@ -1661,7 +1831,7 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
         }
     }
     g_rls.seen += 1;
-    /* Warm up the readout quickly, then amortize the O(d^3) Cholesky solve.
+    /* Warm up the readout quickly, then amortize the O(p^3) Cholesky solve.
        Correlation statistics are still accumulated every step. */
     int due = step == 1 || step == 3 || step == 7 || (step > 0 && step % 15 == 0);
     int first_solve = g_rls.solves == 0;
@@ -1673,6 +1843,10 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
         g_rls.solves++;
         (void)rls_eval_stored(m, f, feat_store, tgt_store, collected);
     }
+    if (ark_train_interrupted()) {
+        free(feat_store); free(tgt_store);
+        return -1.0f;
+    }
     if (g_wave.enabled && g_rls.solves > 0) {
         const float *pfeat = (g_rls.probe_feat && g_rls.probe_n > 0)
                                   ? g_rls.probe_feat : feat_store;
@@ -1680,7 +1854,6 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
                        ? g_rls.probe_tgt[0] : tgt_store[0];
         wave_delta_from_head(m, f, pfeat, ptgt);
     }
-
     free(feat_store); free(tgt_store);
     if (kl_out) *kl_out = 0.0f;
     if (ret_out) {
@@ -1689,7 +1862,7 @@ static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
                        : 0.0f;
     }
     float result = pass_count > 0 ? (float)(pass_ce / (double)pass_count) : -1.0f;
-    int use_probe = g_rls.vocab > 256 && g_rls.d >= 64;
+    int use_probe = g_rls.vocab > 256 && g_rls.pdim >= 64;
     if (use_probe && !first_solve && g_rls.probe_feat && g_rls.probe_tgt &&
         g_rls.probe_n > 0) {
         float probe = rls_eval_stored(m, f, g_rls.probe_feat,
@@ -1731,6 +1904,7 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
                          float *hot_out, int *threads_out)
 {
     if (!m || !f || !tiles || tiles->n == 0) return 0.0f;
+    if (ark_train_poll()) return -1.0f;
 
     if (kl_out) *kl_out = 0.0f;
     if (ret_out) *ret_out = 0.0f;
@@ -1760,6 +1934,7 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
                 m, f, tiles, tokens, B, T, lr * 0.02f, step, &block_loss);
             (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
             (void)ark_wave_tick(m, tiles, step, lr);
+            if (ark_train_interrupted()) return -1.0f;
             if (active_tile) *active_tile = block;
             if (local_out) *local_out = block >= 0 ? block_loss : ce;
             if (hot_out) *hot_out = f->hot_total > 0
@@ -1768,6 +1943,8 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
             return ce;
         }
     }
+
+    if (ark_train_interrupted()) return -1.0f;
 
     /* Models too large for the compact RLS head still learn analytically:
        one streamed tile at a time, never a random perturbation. */
@@ -1780,6 +1957,7 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
             m, f, tiles, tokens, B, T, lr * 0.02f, step, &block_loss);
         (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
         (void)ark_wave_tick(m, tiles, step, lr);
+        if (ark_train_interrupted()) return -1.0f;
         if (kl_out) *kl_out = kl;
         if (ret_out) *ret_out = ret;
         if (active_tile) *active_tile = block;
@@ -1799,6 +1977,7 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
         m, f, tiles, tokens, B, T, lr * 0.02f, step, &block_loss);
     (void)local_router_update(m, f, tokens, T, step, lr * 0.01f);
     (void)ark_wave_tick(m, tiles, step, lr);
+    if (ark_train_interrupted()) return -1.0f;
     if (kl_out) *kl_out = kl;
     if (ret_out) *ret_out = ret;
     if (active_tile) *active_tile = block;

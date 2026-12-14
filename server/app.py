@@ -35,7 +35,7 @@ import datasets as ds  # noqa: E402
 import sizing  # noqa: E402
 import tokenizer as tokmod  # noqa: E402
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 CORE = ROOT / "bin" / "arkforge-core"
 
 
@@ -70,7 +70,7 @@ _STATE = {"registry": None}
 _GPU_CACHE = {"at": 0.0, "info": None}
 STARTER = ROOT / "data" / "starter_corpus.txt"
 CPU_MAX = max(1, os.cpu_count() or 1)
-DEFAULT_THREADS = max(1, min(4, CPU_MAX // 2 or 1))
+DEFAULT_THREADS = max(1, min(2, CPU_MAX // 2 or 1))
 PASSWORD = ""
 SERVER_ENTRY = Path(__file__).resolve()
 SERVER_ARGS = list(sys.argv[1:])
@@ -132,6 +132,20 @@ def configure(home: Path) -> None:
     MODELS.mkdir(parents=True, exist_ok=True)
     SCOPE_CACHE.mkdir(parents=True, exist_ok=True)
     ds.configure(HOME)
+
+
+def write_flag(path: Path) -> None:
+    """Create a control flag atomically; readers only need its existence."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.{time.time_ns()}.tmp")
+        tmp.write_text(str(time.time()), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            path.write_text(str(time.time()), encoding="utf-8")
+        except Exception:
+            pass
 
 
 def atomic_json(path: Path, obj: dict) -> None:
@@ -581,7 +595,7 @@ def detect_gpu() -> dict:
 def hardware_info() -> dict:
     state = hardware_state()
     total_mb, avail_mb = _memory_info()
-    safe_max = max(150, int(avail_mb) - 750) if avail_mb else 150
+    safe_max = min(max(150, int(avail_mb) - 1200), 768) if avail_mb else 150
     gpu = detect_gpu()
     gpu_enabled = bool(state["gpu_enabled"] and gpu.get("gpu_detected"))
     ram_base = int(total_mb) if total_mb else int(safe_max)
@@ -595,6 +609,7 @@ def hardware_info() -> dict:
         vram_budget = int(round(vram_free * state["vram_percent"] / 100.0))
     return {
         "total_ram_mb": int(total_mb),
+        "cpu_threads": CPU_MAX,
         "available_free_ram_mb": int(avail_mb),
         "safe_max_ram_mb": int(safe_max),
         "safe_mode": bool(state["safe_mode"]),
@@ -1015,7 +1030,9 @@ class Run:
             scope_steps[sid] = int(scope_steps.get(sid) or 0) + 1
             scope_tokens[sid] = int(scope_tokens.get(sid) or 0) + delta
         _update_progress(meta, ev, step)
-        meta["status"] = "training" if not self._stop_requested else "stopping"
+        meta["status"] = ("stopping" if self._stop_requested
+                          else "paused" if self._pause_requested
+                          else "training")
         now = time.time()
         if now - self._last_meta_write > 1.2:
             self._last_meta_write = now
@@ -1082,6 +1099,12 @@ class Run:
                 BUS.publish(ev)
         except Exception:
             log(traceback.format_exc())
+        finally:
+            try:
+                if self.proc.stdout:
+                    self.proc.stdout.close()
+            except Exception:
+                pass
 
         rc = self.proc.wait()
         if meta.get("status") not in ("completed", "stopped", "failed", "paused"):
@@ -1122,10 +1145,7 @@ class Run:
             self.proc.terminate()
 
     def _write_flag(self, name: str) -> None:
-        try:
-            (self.dir / name).write_text(str(time.time()), encoding="utf-8")
-        except Exception:
-            pass
+        write_flag(self.dir / name)
 
 
 def _update_progress(meta: dict, ev: dict, step: int) -> None:
@@ -1553,7 +1573,10 @@ class Manager:
         meta["active_hops"] = hops
         atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         try:
-            (model_dir(model_id, meta) / "threads.cfg").write_text(str(threads), encoding="utf-8")
+            cfg = model_dir(model_id, meta) / "threads.cfg"
+            tmp = cfg.with_name(cfg.name + f".{os.getpid()}.tmp")
+            tmp.write_text(str(threads), encoding="utf-8")
+            os.replace(tmp, cfg)
         except OSError:
             pass
         BUS.publish({"event": "threads", "id": model_id, "threads": threads,
@@ -1786,26 +1809,24 @@ class Manager:
             run = self._live_run(model_id)
         except ValueError:
             if meta.get("status") in ("starting", "training"):
-                try:
-                    (model_dir(model_id, meta) / "pause.flag").write_text(
-                        str(time.time()), encoding="utf-8")
-                except OSError:
-                    pass
-                meta["status"] = "pausing"
+                write_flag(model_dir(model_id, meta) / "pause.flag")
+                meta["status"] = "paused"
                 atomic_json(model_dir(model_id, meta) / "meta.json", meta)
                 BUS.publish({"event": "status", "id": model_id,
-                             "status": "pausing"})
-                return {"id": model_id, "status": "pausing"}
+                             "status": "paused"})
+                return {"id": model_id, "status": "paused"}
             raise
         run._pause_requested = True
         run._write_flag("pause.flag")
         if os.name == "posix":
             run.signal(signal.SIGCONT)
-        run.status = "pausing"
-        run.meta["status"] = "pausing"
+        # Optimistic UI: the worker checks the flag inside its token loop and
+        # emits a precise paused event a few milliseconds later.
+        run.status = "paused"
+        run.meta["status"] = "paused"
         atomic_json(model_dir(model_id, meta) / "meta.json", run.meta)
-        BUS.publish({"event": "status", "id": model_id, "status": "pausing"})
-        return {"id": model_id, "status": "pausing"}
+        BUS.publish({"event": "status", "id": model_id, "status": "paused"})
+        return {"id": model_id, "status": "paused"}
 
     def resume(self, model_id: str, payload: dict | None = None) -> dict:
         meta = self.get_model(model_id)

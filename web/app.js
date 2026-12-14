@@ -720,6 +720,7 @@
     $("#expandHint").textContent = busy ? "Pause training to expand capacity without losing weights." : `You can expand up to ${m.max_target_label || "—"} without starting over.`;
 
     renderTrainScopes(m, full);
+    renderModelThreads(m);
     renderDisk(m);
     renderScout(m.scout || S.scout);
 
@@ -821,6 +822,20 @@
     $("#warmupBtn").disabled = !canWarm;
   }
 
+  function renderModelThreads(m) {
+    const el = $("#modelThreads");
+    if (!el) return;
+    const h = S.hardware || {};
+    const max = Math.max(1, Number(h.cpu_threads) || navigator.hardwareConcurrency || 1);
+    el.max = max;
+    const fallback = Math.min(2, Math.max(1, Math.floor(max / 2)));
+    const current = Math.max(1, Math.min(max, Number(m?.threads) || fallback));
+    el.value = current;
+    el.disabled = !m;
+    $("#modelThreadsOut").textContent = `${current} of ${max}`;
+    $("#modelThreadsVal").textContent = m ? `${current} threads` : "—";
+  }
+
   function renderHardware(h) {
     if (!h) return;
     S.hardware = h;
@@ -845,7 +860,6 @@
     }
     const newSafe = $("#newSafeMode");
     if (newSafe) {
-      newSafe.checked = !!h.safe_mode;
       $("#newRamPercent").value = h.ram_percent ?? 50;
       const newGpu = $("#newGpuToggle");
       newGpu.value = h.gpu_enabled ? "on" : "off";
@@ -977,12 +991,12 @@
   $("#resumeBtn").addEventListener("click", resumeTraining);
   $("#pauseBtn").addEventListener("click", () => {
     if (!S.selected) return;
-    S.selected.status = "pausing";
+    S.selected.status = "paused";
     $("#pauseBtn").textContent = "Pausing…";
     $("#pauseBtn").disabled = true;
-    $("#progressLabel").textContent = "Pausing safely — engine stays warm…";
+    $("#progressLabel").textContent = "Paused · engine stays warm";
     api("/api/train/pause", { method: "POST", body: JSON.stringify({ id: S.selected.id }) })
-      .then(() => { toast("Pausing after the current step…"); refreshModels(false); })
+      .then(() => { toast("Paused instantly · weights safe", "ok"); refreshModels(false); })
       .catch((e) => { toast(e.message, "error"); if (S.selected) { S.selected.status = "training"; renderTrain(S.selected, false); } refreshModels(false); });
   });
   $("#stopBtn").addEventListener("click", () => {
@@ -1076,6 +1090,7 @@
     S.newTarget = 1_000_000;
     S.newBudget = null;
     $("#onlineToggle").checked = false;
+    $("#newSafeMode").checked = true;
     $("#newCustomText").value = "";
     $("#newFileTags").innerHTML = "";
     $("#newMode").value = "continuous";
@@ -1487,6 +1502,23 @@
   $("#warmupBtn").addEventListener("click", quickWarmup);
 
   // ---------------------------------------------------------------- hardware
+  $("#modelThreads").addEventListener("input", () => {
+    const v = +$("#modelThreads").value;
+    $("#modelThreadsOut").textContent = `${v} of ${$("#modelThreads").max}`;
+    $("#modelThreadsVal").textContent = `${v} threads`;
+  });
+  $("#modelThreads").addEventListener("change", async () => {
+    if (!S.selected) return;
+    try {
+      const r = await api("/api/threads", {
+        method: "POST",
+        body: JSON.stringify({ id: S.selected.id, threads: +$("#modelThreads").value }),
+      });
+      S.selected.threads = r.threads;
+      $("#modelThreadsVal").textContent = `${r.threads} threads`;
+      toast(`Compute threads set to ${r.threads}`, "ok");
+    } catch (e) { toast(e.message, "error"); }
+  });
   $("#safeModeToggle").addEventListener("change", () => {
     saveHardware({ safe_mode: $("#safeModeToggle").checked });
   });

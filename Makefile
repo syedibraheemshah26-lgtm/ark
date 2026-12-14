@@ -36,6 +36,8 @@ run: bin/arkforge-core
 
 test: bin/arkforge-core
 	python3 tests/smoke_test.py
+	python3 tests/test_v180.py
+	python3 tests/test_v181.py
 
 clean:
 	rm -f bin/arkforge-core

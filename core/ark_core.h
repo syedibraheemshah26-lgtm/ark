@@ -14,7 +14,7 @@
 #include <string.h>
 #include <math.h>
 
-#define ARK_VERSION "1.8.0"
+#define ARK_VERSION "1.8.1"
 #define ARK_MAGIC "ARKMDL01"
 #define ARK_MAX_TENSORS 2048
 #define ARK_NAME_LEN 32
@@ -268,6 +268,13 @@ int    ark_seq_bin(int index, int count);
 void   ark_seq_bin_accumulate(float *bins, const float *x, int d, int bin);
 double ark_now_sec(void);
 uint64_t ark_unix_time(void);
+
+/* Cooperative mid-step training control. */
+void ark_train_set_control(const char *pause_path, const char *stop_path);
+void ark_train_set_threads_cfg(const char *path);
+void ark_train_clear_control(void);
+int  ark_train_interrupted(void);
+int  ark_train_poll(void);
 
 int  ark_tiles_build(ark_model_t *m, size_t tile_bytes, ark_tile_list_t *out);
 void ark_tiles_free(ark_tile_list_t *tl);
