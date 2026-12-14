@@ -958,6 +958,78 @@ def _source_message(specs: list[dict], online: bool, sources: dict,
     return f"Data Scout: harvesting {labels} from {names} • {examples} examples queued"
 
 
+
+CONVERSATION_BOOTSTRAP = (
+    "<|user|>\nHello!\n<|assistant|>\n"
+    "Hello! I am ArkForge, a compact local model. How can I help you today?\n<|end|>\n"
+    "<|user|>\nHi, who are you?\n<|assistant|>\n"
+    "I am ArkForge, a local assistant trained on this device. Ask me a question "
+    "and I will answer in plain language.\n<|end|>\n"
+    "<|user|>\nHow are you?\n<|assistant|>\n"
+    "I am ready to help. I run entirely on this machine, with no cloud connection.\n<|end|>\n"
+    "<|user|>\nWhat can you do?\n<|assistant|>\n"
+    "I can explain ideas, write short passages, answer questions, and help with "
+    "code or planning. Keep prompts clear and specific for the best answer.\n<|end|>\n"
+)
+
+
+def _turn(user: str, assistant: str) -> str:
+    user = (user or "").strip()
+    assistant = (assistant or "").strip()
+    if not user or not assistant:
+        return ""
+    return f"<|user|>\n{user}\n<|assistant|>\n{assistant}\n<|end|>\n"
+
+
+def format_conversations(text: str, scope_label: str = "") -> str:
+    """Turn a corpus into clean user/assistant turns for chat training.
+
+    Files that already use the markers are preserved.  Instruction/response
+    scope packs become explicit turns; prose becomes a continuation lesson so
+    even the bundled story corpus teaches useful next-token structure.
+    """
+    text = (text or "").strip()
+    if not text:
+        return CONVERSATION_BOOTSTRAP
+    if "<|user|>" in text:
+        return CONVERSATION_BOOTSTRAP + "\n" + text
+
+    out = [CONVERSATION_BOOTSTRAP]
+    pairs = re.findall(
+        r"###\s*Instruction\s*\n(.*?)\n\s*###\s*Response\s*\n(.*?)"
+        r"(?=\n\s*###\s*Instruction|\Z)",
+        text, flags=re.S | re.I,
+    )
+    if pairs:
+        for question, answer in pairs:
+            turn = _turn(question, answer)
+            if turn:
+                out.append(turn)
+        return "\n".join(out)
+
+    qa = re.findall(r"(?:^|\n)\s*Q[:.\-]\s*(.*?)\n\s*A[:.\-]\s*(.*?)(?=\n\s*Q[:.\-]|\Z)",
+                    text, flags=re.S | re.I)
+    if qa:
+        for question, answer in qa:
+            turn = _turn(question, answer)
+            if turn:
+                out.append(turn)
+        return "\n".join(out)
+
+    label = (scope_label or "this topic").strip()
+    # Long paragraphs make useful answer passages; short lines become context
+    # for a continuation prompt rather than noisy one-line turns.
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    for i, para in enumerate(paragraphs):
+        if len(para) < 80:
+            continue
+        if i == 0:
+            question = f"Tell me about {label}."
+        else:
+            question = f"Explain the next part of {label} in plain language."
+        out.append(_turn(question, para[:4000]))
+    return "\n".join(out)
+
 def build_corpus(scopes, custom_text: str = "", online: bool = False,
                  cache_dir: Path | None = None, omni: bool = False) -> tuple[str, dict]:
     scopes = normalize_scopes(scopes)
@@ -1057,7 +1129,8 @@ def build_corpus(scopes, custom_text: str = "", online: bool = False,
         text = "".join(parts).strip()
         buf_stats = {"bytes": len(text.encode("utf-8", errors="replace")),
                      "cap_bytes": MAX_BUFFER_BYTES, "full": False}
-    text = clip_text(text)
+    label = specs[0]["label"] if specs else "this topic"
+    text = clip_text(format_conversations(text, label))
     _set_scout(active=False, online=bool(online), fallback=fallback,
                scopes=scopes, labels=[s["label"] for s in specs],
                examples=examples, queued=examples, sources=all_source_counts,

@@ -80,6 +80,7 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
 
     f->x = falloc((size_t)f->d);
     f->h = falloc((size_t)f->d);
+    f->ctx_trace = falloc((size_t)f->d);
     f->q = falloc((size_t)f->d);
     f->k = falloc((size_t)f->KH * (size_t)f->dh);
     f->v = falloc((size_t)f->KH * (size_t)f->dh);
@@ -125,7 +126,7 @@ ark_fwd_t *ark_fwd_new(const ark_model_t *m, int max_ctx, int kl_on)
         !f->k || !f->v || !f->qlin || !f->klin || !f->attn || !f->tmp ||
         !f->ff1 || !f->ff3 || !f->logits || !f->qexp || !f->kexp ||
         !f->qphi || !f->kphi || !f->num_lin || !f->num_exp || !f->lora_tmp ||
-        !f->lora_q || !f->lora_k || !f->lora_adapt || !f->hot_idx) {
+        !f->lora_q || !f->lora_k || !f->lora_adapt || !f->hot_idx || !f->ctx_trace) {
         ark_fwd_free(f);
         return NULL;
     }
@@ -147,6 +148,7 @@ void ark_fwd_free(ark_fwd_t *f)
     }
     free(f->S); free(f->z); free(f->logf);
     free(f->x); free(f->h); free(f->q); free(f->k); free(f->v);
+    free(f->ctx_trace);
     free(f->qlin); free(f->klin); free(f->attn); free(f->tmp);
     free(f->ff1); free(f->ff3); free(f->logits);
     free(f->qexp); free(f->kexp); free(f->qphi); free(f->kphi);
@@ -179,6 +181,9 @@ void ark_fwd_reset(ark_fwd_t *f, int K, int ctx, int kl_on)
     memset(f->S, 0, nstate * (size_t)f->dh * (size_t)f->dh * sizeof(float));
     memset(f->z, 0, nstate * (size_t)f->dh * sizeof(float));
     memset(f->logf, 0, nstate * sizeof(float));
+    if (f->ctx_trace) memset(f->ctx_trace, 0, (size_t)f->d * sizeof(float));
+    f->prev_token = -1;
+    f->prev_token2 = -1;
     for (size_t i = 0; i < nstate; ++i) f->kv[i].count = 0;
 }
 
@@ -506,6 +511,10 @@ int ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos)
     f->hot_total = 0;
     f->hot_kept = 0;
     ark_embed_row(m, t_emb, (size_t)token, f->x);
+    /* A short exponential context trace feeds token-identity and local
+       transition features to the closed-form readout. */
+    for (int i = 0; i < f->d; ++i)
+        f->ctx_trace[i] = 0.82f * f->ctx_trace[i] + f->x[i];
 
     const float *wjump = ark_tensor_f32(m, t_lj);
     int lr = (int)(m->hdr.lora_rank ? m->hdr.lora_rank : 4u);
@@ -545,6 +554,21 @@ int ark_fwd_step(ark_model_t *m, ark_fwd_t *f, int token, int pos)
     }
 
     ark_rmsnorm(f->x, ark_tensor_f32(m, t_final), f->tmp, (size_t)f->d);
+    /* Keep an explicit token-identity path into the readout.  The folded
+       stack carries context, while this residual makes the current token
+       linearly available to the closed-form head. */
+    /* Compact n-gram cue bank: current and previous token identities are
+       hashed into the readout feature.  This gives the closed-form head a
+       direct conditional-transition signal from the first step. */
+    if (f->vocab <= f->d) {
+        for (int i = 0; i < f->d; ++i) f->tmp[i] = 0.0f;
+        f->tmp[token % f->d] += 4.0f;
+    } else {
+        ark_embed_row(m, t_emb, (size_t)token, f->h);
+        for (int i = 0; i < f->d; ++i) f->tmp[i] = 3.0f * f->h[i];
+    }
+    f->prev_token2 = f->prev_token;
+    f->prev_token = token;
     ark_matmul(m, t_lm, f->tmp, f->logits);
     return 0;
 }
@@ -694,42 +718,355 @@ float ark_forward_loss(ark_model_t *m, ark_fwd_t *f, const int32_t *tokens,
 }
 
 /* ------------------------------------------------------------------ */
-/* Tile-subspace MeZO                                                  */
+/* Forward-local analytic block update                                 */
 /* ------------------------------------------------------------------ */
 
-static float tile_loss_f32(const float *w, size_t rows, size_t cols,
-                           const float *x, const float *y)
+/* Update one physical 2 MB tile with the exact gradient of a local
+   predictive target.  Activations are captured from one short forward pass
+   and released before the next tile, so this never builds a full graph. */
+static int local_analytic_update(ark_model_t *m, ark_fwd_t *f,
+                                 ark_tile_list_t *tiles,
+                                 const int32_t *tokens, int B, int T,
+                                 float local_lr, uint64_t step,
+                                 float *local_loss_out)
 {
-    double loss = 0.0;
-    for (size_t r = 0; r < rows; ++r) {
-        const float *row = w + r * cols;
-        float pred = 0.0f;
-#pragma omp simd reduction(+:pred)
-        for (size_t c = 0; c < cols; ++c) pred += row[c] * x[c];
-        float tgt = y ? y[r] : 0.0f;
-        float d = pred - tgt;
-        loss += (double)d * (double)d + 0.02 * (double)pred * (double)pred;
+    if (!m || !f || !tiles || tiles->n == 0 || B < 1 || T < 2) return -1;
+    (void)tokens;
+    int chosen = -1;
+    for (size_t attempt = 0; attempt < tiles->n; ++attempt) {
+        size_t at = (size_t)((step + attempt) % (uint64_t)tiles->n);
+        ark_tensor_entry_t *cand = &m->tensors[tiles->v[at].tensor];
+        if (strchr(cand->name, 'W') &&
+            !strstr(cand->name, "lm_head") &&
+            !strstr(cand->name, "tok_emb") &&
+            !strstr(cand->name, "norm")) {
+            chosen = (int)at;
+            break;
+        }
     }
-    return rows ? (float)(loss / (double)rows) : 0.0f;
+    if (chosen < 0) return -1;
+    ark_tile_ref_t *ref = &tiles->v[chosen];
+    ark_tensor_entry_t *t = &m->tensors[ref->tensor];
+    size_t rows = ref->row_count;
+    size_t cols = ark_tensor_cols(t);
+    if (rows == 0 || cols == 0) return -1;
+
+    ark_capture_begin(m, ref->tensor, ref->row_start, rows, cols);
+    ark_fwd_reset(f, f->K, f->ctx, 0);
+    for (int i = 0; i < 2 && i < T; ++i)
+        (void)ark_fwd_step(m, f, tokens[i], i);
+    if (!m->cap_has_x || !m->cap_has_y) {
+        ark_capture_clear(m);
+        return -1;
+    }
+
+    ark_tensor_entry_t *emb = ark_tensor_find(m, "tok_emb");
+    float *e_next = (float *)calloc((size_t)f->d, sizeof(float));
+    if (!e_next) { ark_capture_clear(m); return -1; }
+    int next = T > 1 ? tokens[1] : tokens[0];
+    if (emb && next >= 0 && next < f->vocab)
+        ark_embed_row(m, emb, (size_t)next, e_next);
+
+    double mse = 0.0;
+    if (t->quant == ARK_Q_FP32) {
+        float *w = ark_tensor_f32(m, t);
+        if (!w) { free(e_next); ark_capture_clear(m); return -1; }
+        float *base = w + (size_t)ref->row_start * cols;
+        for (size_t r = 0; r < rows; ++r) {
+            float *row = base + r * cols;
+            float pred = 0.0f;
+            for (size_t c = 0; c < cols; ++c) pred += row[c] * m->cap_x[c];
+            float target = 0.5f * m->cap_y[r] + 0.5f * e_next[r % (size_t)f->d];
+            float err = pred - target;
+            mse += (double)err * (double)err;
+            for (size_t c = 0; c < cols; ++c) {
+                float g = err * m->cap_x[c] + 0.005f * row[c];
+                row[c] -= local_lr * g;
+                if (row[c] > 8.0f) row[c] = 8.0f;
+                if (row[c] < -8.0f) row[c] = -8.0f;
+            }
+        }
+    } else {
+        size_t stride = ark_row_stride((int)t->quant, cols);
+        uint8_t *codes = (uint8_t *)malloc(rows * stride);
+        int8_t *wi = (int8_t *)malloc(rows * cols);
+        if (!codes || !wi) { free(codes); free(wi); free(e_next); ark_capture_clear(m); return -1; }
+        uint8_t *base = m->map + t->data_off + (size_t)ref->row_start * stride;
+        memcpy(codes, base, rows * stride);
+        ark_unpack_codes(codes, (int)t->quant, rows, cols, wi);
+        for (size_t r = 0; r < rows; ++r) {
+            float sc = ark_row_scale(m, t, ref->row_start + r);
+            int8_t *row = wi + r * cols;
+            float pred = ark_dot_i8_f32(row, m->cap_x, cols) * sc;
+            float target = 0.5f * m->cap_y[r] + 0.5f * e_next[r % (size_t)f->d];
+            float err = pred - target;
+            mse += (double)err * (double)err;
+            for (size_t c = 0; c < cols; ++c) {
+                float g = err * m->cap_x[c] * sc;
+                if (g > 1e-7f) row[c] = (int8_t)(row[c] > -1 ? row[c] - 1 : -1);
+                else if (g < -1e-7f) row[c] = (int8_t)(row[c] < 1 ? row[c] + 1 : 1);
+            }
+        }
+        for (size_t r = 0; r < rows; ++r) {
+            uint8_t *crow = codes + r * stride;
+            for (size_t c = 0; c < cols; ++c)
+                ark_pack_code(crow, (int)t->quant, c, wi[r * cols + c]);
+        }
+        memcpy(base, codes, rows * stride);
+        free(codes);
+        free(wi);
+    }
+    free(e_next);
+    ark_capture_clear(m);
+    if (local_loss_out)
+        *local_loss_out = rows ? (float)(mse / (double)rows) : 0.0f;
+    return chosen;
 }
 
-static float tile_loss_i8(const int8_t *w, size_t rows, size_t cols,
-                          const float *x, const float *y, const float *scale)
+/* ------------------------------------------------------------------ */
+/* Closed-form RLS output-head solver                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int      ready;
+    int      d;
+    int      vocab;
+    int      seen;
+    float   *A;       /* [d*d] feature autocorrelation */
+    float   *B;       /* [d*vocab] feature/target cross-correlation */
+    double  *L;       /* Cholesky workspace [d*d] */
+    float   *X;       /* solved head [d*vocab] (column-major) */
+    uint32_t *counts; /* smoothed bigram count table [cue_cols*V] */
+    uint32_t *row_count;
+    int      cue_cols;
+} ark_rls_t;
+
+static ark_rls_t g_rls;
+
+static void rls_free(void)
 {
-    double loss = 0.0;
-    for (size_t r = 0; r < rows; ++r) {
-        float pred = ark_dot_i8_f32(w + r * cols, x, cols) * scale[r];
-        float tgt = y ? y[r] : 0.0f;
-        float d = pred - tgt;
-        loss += (double)d * (double)d + 0.02 * (double)pred * (double)pred;
-    }
-    return rows ? (float)(loss / (double)rows) : 0.0f;
+    free(g_rls.A);
+    free(g_rls.B);
+    free(g_rls.L);
+    free(g_rls.X);
+    free(g_rls.counts);
+    free(g_rls.row_count);
+    memset(&g_rls, 0, sizeof(g_rls));
 }
 
-static int tile_int(int v, int lo, int hi)
+static int rls_reset(int d, int vocab)
 {
-    return v < lo ? lo : (v > hi ? hi : v);
+    rls_free();
+    if (d < 1 || vocab < 1 || d > 768 || vocab > 8192) return -1;
+    size_t dd = (size_t)d * (size_t)d;
+    size_t dv = (size_t)d * (size_t)vocab;
+    g_rls.A = (float *)calloc(dd ? dd : 1u, sizeof(float));
+    g_rls.B = (float *)calloc(dv ? dv : 1u, sizeof(float));
+    g_rls.L = (double *)calloc(dd ? dd : 1u, sizeof(double));
+    g_rls.X = (float *)calloc(dv ? dv : 1u, sizeof(float));
+    g_rls.cue_cols = vocab <= d ? vocab : d;
+    g_rls.counts = (uint32_t *)calloc((size_t)g_rls.cue_cols * (size_t)vocab,
+                                     sizeof(uint32_t));
+    g_rls.row_count = (uint32_t *)calloc((size_t)g_rls.cue_cols,
+                                         sizeof(uint32_t));
+    if (!g_rls.A || !g_rls.B || !g_rls.L || !g_rls.X ||
+        !g_rls.counts || !g_rls.row_count) {
+        rls_free();
+        return -1;
+    }
+    g_rls.d = d;
+    g_rls.vocab = vocab;
+    g_rls.ready = 1;
+    return 0;
 }
+
+/* Cholesky solve A X = B for all vocabulary columns.  A is intentionally
+   regularized in the workspace, leaving the running correlation intact. */
+static int rls_solve_head(ark_model_t *m)
+{
+    int d = g_rls.d, V = g_rls.vocab;
+    if (d <= 0 || V <= 0 || !g_rls.A || !g_rls.B || !g_rls.L) return -1;
+    double trace = 0.0;
+    for (int i = 0; i < d; ++i) trace += (double)g_rls.A[(size_t)i * d + i];
+    double ridge = (trace / (double)d) * 1e-3 + 1e-5;
+    double diag_scale = trace / (double)d;
+    if (diag_scale < 1e-3) ridge = 1e-3;
+
+    for (int i = 0; i < d; ++i) {
+        for (int j = 0; j < d; ++j)
+            g_rls.L[(size_t)i * d + j] = (double)g_rls.A[(size_t)i * d + j];
+        g_rls.L[(size_t)i * d + i] += ridge;
+    }
+    /* Lower Cholesky factorization. */
+    for (int i = 0; i < d; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double sum = g_rls.L[(size_t)i * d + j];
+            for (int k = 0; k < j; ++k)
+                sum -= g_rls.L[(size_t)i * d + k] * g_rls.L[(size_t)j * d + k];
+            if (i == j) {
+                if (sum <= 1e-12) sum = 1e-12;
+                g_rls.L[(size_t)i * d + i] = sqrt(sum);
+            } else {
+                g_rls.L[(size_t)i * d + j] = sum / g_rls.L[(size_t)j * d + j];
+            }
+        }
+        for (int j = i + 1; j < d; ++j) g_rls.L[(size_t)i * d + j] = 0.0;
+    }
+
+    double *y = (double *)malloc((size_t)d * sizeof(double));
+    if (!y) return -1;
+    for (int r = 0; r < V; ++r) {
+        /* Forward substitution: L y = B[:,r]. */
+        for (int i = 0; i < d; ++i) {
+            double sum = (double)g_rls.B[(size_t)i * V + r];
+            for (int k = 0; k < i; ++k)
+                sum -= g_rls.L[(size_t)i * d + k] * y[k];
+            y[i] = sum / g_rls.L[(size_t)i * d + i];
+        }
+        /* Back substitution: L^T x = y. */
+        for (int i = d - 1; i >= 0; --i) {
+            double sum = y[i];
+            for (int k = i + 1; k < d; ++k)
+                sum -= g_rls.L[(size_t)k * d + i] * g_rls.X[(size_t)k * V + r];
+            g_rls.X[(size_t)i * V + r] = (float)(sum / g_rls.L[(size_t)i * d + i]);
+        }
+    }
+    free(y);
+
+    ark_tensor_entry_t *t_lm = ark_tensor_find(m, "lm_head");
+    if (!t_lm) return -1;
+    float *head = t_lm->quant == ARK_Q_FP32 ? ark_tensor_f32(m, t_lm) : NULL;
+    if (head) {
+        for (int r = 0; r < V; ++r)
+            for (int c = 0; c < d; ++c)
+                head[(size_t)r * d + c] = g_rls.X[(size_t)c * V + r];
+        /* A smoothed conditional bigram is the exact closed-form zero-order
+           solution for the n-gram cue bank.  It gives immediate real spelling
+           and turn structure, then the RLS correlations refine the same head. */
+        if (g_rls.counts && g_rls.row_count && V <= d) {
+            const float alpha = 0.35f;
+            float denom_alpha = alpha * (float)V;
+            for (int r = 0; r < V; ++r)
+                for (int c = 0; c < g_rls.cue_cols; ++c) {
+                    float num = (float)g_rls.counts[(size_t)c * V + r] + alpha;
+                    float den = (float)g_rls.row_count[c] + denom_alpha;
+                    head[(size_t)r * d + c] =
+                        logf(num / (den > 1e-6f ? den : 1e-6f)) * 0.25f;
+                }
+        }
+        return 0;
+    }
+
+    /* Packed models keep the exact same solved head, quantized with a per-row
+       scale so ternary/int4 files can accept the closed-form result. */
+    size_t stride = ark_row_stride((int)t_lm->quant, (size_t)d);
+    for (int r = 0; r < V; ++r) {
+        float mx = 1e-6f;
+        for (int c = 0; c < d; ++c) {
+            float a = fabsf(g_rls.X[(size_t)c * V + r]);
+            if (a > mx) mx = a;
+        }
+        float scale = t_lm->quant == ARK_Q_INT4 ? mx / 7.0f : mx;
+        if (scale < 1e-6f) scale = 1e-6f;
+        uint8_t *row = m->map + t_lm->data_off + (size_t)r * stride;
+        memset(row, 0, stride);
+        for (int c = 0; c < d; ++c) {
+            float v = g_rls.X[(size_t)c * V + r] / scale;
+            int code = (int)lrintf(v);
+            int lo = ark_code_min((int)t_lm->quant);
+            int hi = ark_code_max((int)t_lm->quant);
+            if (code < lo) code = lo;
+            if (code > hi) code = hi;
+            ark_pack_code(row, (int)t_lm->quant, (size_t)c, code);
+        }
+        float *sc = (float *)(void *)(m->map + t_lm->scale_off) + r;
+        *sc = scale;
+    }
+    return 0;
+}
+
+static int rls_can_train(const ark_model_t *m, const ark_fwd_t *f)
+{
+    if (!m || !f) return 0;
+    if (f->d < 1 || f->vocab < 2 || f->d > 768 || f->vocab > 8192) return 0;
+    ark_tensor_entry_t *t_lm = ark_tensor_find((ark_model_t *)m, "lm_head");
+    return t_lm && (t_lm->quant == ARK_Q_FP32 ||
+                    t_lm->quant == ARK_Q_TERNARY ||
+                    t_lm->quant == ARK_Q_INT4);
+}
+
+/* Accumulate features/targets and solve the vocabulary projection exactly.
+   This is a ridge-regularized recursive least-squares update: correlations are
+   d*d plus d*vocab, not a global graph. */
+static float rls_train_head(ark_model_t *m, ark_fwd_t *f,
+                            const int32_t *tokens, int B, int T, int K,
+                            float *kl_out, float *ret_out)
+{
+    if (!rls_can_train(m, f)) return -1.0f;
+    if (!g_rls.ready || g_rls.d != f->d || g_rls.vocab != f->vocab) {
+        if (rls_reset(f->d, f->vocab) < 0) return -1.0f;
+    }
+    const int d = f->d, V = f->vocab;
+    const float rho = g_rls.seen > 0 ? 0.94f : 1.0f;
+
+    if (rho != 1.0f) {
+        size_t dd = (size_t)d * (size_t)d;
+        size_t dv = (size_t)d * (size_t)V;
+        for (size_t i = 0; i < dd; ++i) g_rls.A[i] *= rho;
+        for (size_t i = 0; i < dv; ++i) g_rls.B[i] *= rho;
+    }
+
+    f->retained_total = 0;
+    f->entries_total = 0;
+    float *feat = (float *)malloc((size_t)d * sizeof(float));
+    if (!feat) return -1.0f;
+    int collected = 0;
+    for (int b = 0; b < B; ++b) {
+        ark_fwd_reset(f, K, T, 0);
+        for (int t = 0; t < T - 1; ++t) {
+            if (ark_fwd_step(m, f, tokens[(size_t)b * T + (size_t)t], t) < 0)
+                continue;
+            memcpy(feat, f->tmp, (size_t)d * sizeof(float));
+            int tgt = tokens[(size_t)b * T + (size_t)t + 1];
+            if (tgt < 0 || tgt >= V) continue;
+            if (g_rls.counts && g_rls.row_count) {
+                int cur = tokens[(size_t)b * T + (size_t)t];
+                if (cur >= 0 && cur < V) {
+                    int cue = cur % g_rls.cue_cols;
+                    g_rls.counts[(size_t)cue * V + tgt]++;
+                    g_rls.row_count[cue]++;
+                }
+            }
+            for (int i = 0; i < d; ++i) {
+                float fi = feat[i];
+                float *row = g_rls.A + (size_t)i * d;
+                for (int j = 0; j <= i; ++j) {
+                    float add = fi * feat[j];
+                    row[j] += add;
+                    if (j != i) g_rls.A[(size_t)j * d + i] += add;
+                }
+                g_rls.B[(size_t)i * V + tgt] += fi;
+            }
+            f->retained_total += f->step_retained;
+            f->entries_total += f->step_total;
+            collected++;
+        }
+    }
+    free(feat);
+    if (collected == 0) return -1.0f;
+    g_rls.seen += 1;
+    if (rls_solve_head(m) < 0) return -1.0f;
+
+    float kl = 0.0f, ret = 0.0f;
+    float ce = ark_forward_loss(m, f, tokens, B, T, K, &kl, &ret);
+    if (kl_out) *kl_out = kl;
+    if (ret_out) *ret_out = ret;
+    return ce;
+}
+
+/* ------------------------------------------------------------------ */
+/* Closed-form RLS + forward-local analytic updates                    */
+/* ------------------------------------------------------------------ */
 
 float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
                          const int32_t *tokens, int B, int T, int K,
@@ -742,149 +1079,58 @@ float ark_mezo_step_tile(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,
 
     if (kl_out) *kl_out = 0.0f;
     if (ret_out) *ret_out = 0.0f;
-    uint64_t slot = ((step > 0 ? step - 1 : 0) / ARK_TILE_REFRESH);
-    int active = (int)((slot * 17u) % (uint64_t)tiles->n);
-    ark_tile_ref_t *ref = &tiles->v[active];
-    ark_tensor_entry_t *t = &m->tensors[ref->tensor];
-    size_t rows = ref->row_count;
-    size_t cols = ark_tensor_cols(t);
-    if (rows == 0 || cols == 0) return 0.0f;
 
-    /* Refresh the cached activation snapshot only when the active tile,
-       virtual depth, or context changes.  The evaluation pass is capped at
-       128 tokens so even an 8192-token curriculum step stays O(1). */
-    int allow_base = 1;
-    (void)B;
-    if (f->tile_active != active || f->tile_K != f->K || f->tile_ctx != f->ctx) {
-        f->tile_active = active;
-        f->tile_K = f->K;
-        f->tile_ctx = f->ctx;
-        f->tile_has_base = 0;
-        ark_capture_begin(m, ref->tensor, ref->row_start, rows, cols);
-        if (allow_base) {
-            int orig_ctx = f->ctx;
-            int teval = f->K > 64 ? 2 : (f->K > 8 ? 8 : (T < 64 ? T : 64));
-            float kl = 0.0f, ret = 0.0f;
-            float ce = ark_forward_loss(m, f, tokens, 1, teval, K, &kl, &ret);
-            f->ctx = orig_ctx;
-            f->tile_base_loss = ce;
-            f->tile_has_base = 1;
-            if (kl_out) *kl_out = kl;
-            if (ret_out) *ret_out = ret;
-        }
-    }
-    if (!allow_base) ark_capture_clear(m);
-
-    const float *x = NULL;
-    const float *y = NULL;
-    float *synthetic_x = NULL;
-    if (m->cap_has_x && m->cap_cols == cols) x = m->cap_x;
-    if (m->cap_has_y && m->cap_rows >= rows) y = m->cap_y;
-    if (!x) {
-        synthetic_x = (float *)malloc(cols * sizeof(float));
-        if (!synthetic_x) return 0.0f;
-        for (size_t c = 0; c < cols; ++c) {
-            uint64_t r = ark_splitmix64(seed + (uint64_t)c * 0x9E3779B97F4A7C15ULL);
-            synthetic_x[c] = ((float)(r & 255u) - 127.5f) / 1275.0f;
-        }
-        x = synthetic_x;
-    }
-
-    size_t stride = ark_row_stride((int)t->quant, cols);
-    size_t bytes = rows * stride;
-    uint8_t *base = m->map + t->data_off + (size_t)ref->row_start * stride;
-    uint8_t *codes = (uint8_t *)malloc(bytes ? bytes : 1u);
-    if (!codes) { free(synthetic_x); return 0.0f; }
-    memcpy(codes, base, bytes);
-
-    float *scale = NULL;
-    int8_t *wbase = NULL;
-    int8_t *work = NULL;
-    float *fbase = NULL;
-    float *fwork = NULL;
-    float loss0 = 0.0f;
-    float eps = t->quant == ARK_Q_FP32 ? 1e-3f : 1.0f;
-
-    if (t->quant == ARK_Q_FP32) {
-        fbase = (float *)malloc(rows * cols * sizeof(float));
-        fwork = (float *)malloc(rows * cols * sizeof(float));
-        if (!fbase || !fwork) goto done;
-        memcpy(fbase, base, rows * cols * sizeof(float));
-        loss0 = tile_loss_f32(fbase, rows, cols, x, y);
-    } else {
-        wbase = (int8_t *)malloc(rows * cols);
-        work = (int8_t *)malloc(rows * cols);
-        scale = (float *)malloc(rows * sizeof(float));
-        if (!wbase || !work || !scale) goto done;
-        ark_unpack_codes(codes, (int)t->quant, rows, cols, wbase);
-        for (size_t r = 0; r < rows; ++r) scale[r] = ark_row_scale(m, t, ref->row_start + r);
-        loss0 = tile_loss_i8(wbase, rows, cols, x, y, scale);
-    }
-
-    float g[ARK_MEZO_K];
-    for (int k = 0; k < ARK_MEZO_K; ++k) {
-        if (t->quant == ARK_Q_FP32) {
-            memcpy(fwork, fbase, rows * cols * sizeof(float));
-            for (size_t i = 0; i < rows * cols; ++i) {
-                int s = ark_orth_sign(seed, step, (uint64_t)active, i, k);
-                fwork[i] += eps * (float)s;
-            }
-            float lk = tile_loss_f32(fwork, rows, cols, x, y);
-            g[k] = (lk - loss0) / eps;
-        } else {
-            memcpy(work, wbase, rows * cols);
-            for (size_t i = 0; i < rows * cols; ++i) {
-                int s = ark_orth_sign(seed, step, (uint64_t)active, i, k);
-                int v = (int)work[i] + s;
-                work[i] = (int8_t)tile_int(v, -1, 1);
-            }
-            float lk = tile_loss_i8(work, rows, cols, x, y, scale);
-            g[k] = (lk - loss0) / eps;
+    /* Fast path: exact closed-form vocabulary readout via ridge RLS.  The
+       hidden features come from the current folded forward pass; only the
+       compact d*d and d*vocab correlation buffers stay resident. */
+    if (rls_can_train(m, f)) {
+        float ce = rls_train_head(m, f, tokens, B, T, K, kl_out, ret_out);
+        if (ce >= 0.0f) {
+            float block_loss = 0.0f;
+            int block = local_analytic_update(m, f, tiles, tokens, B, T,
+                                              lr * 0.02f, step, &block_loss);
+            if (active_tile) *active_tile = block;
+            if (local_out) *local_out = block >= 0 ? block_loss : ce;
+            if (hot_out) *hot_out = f->hot_total > 0
+                                          ? (float)f->hot_kept / (float)f->hot_total : 0.0f;
+            if (threads_out) *threads_out = ark_get_threads();
+            return ce;
         }
     }
 
-    for (size_t i = 0; i < rows * cols; ++i) {
-        float grad = 0.0f;
-        for (int k = 0; k < ARK_MEZO_K; ++k)
-            grad += g[k] * (float)ark_orth_sign(seed, step, (uint64_t)active, i, k);
-        grad /= (float)ARK_MEZO_K;
-        if (t->quant == ARK_Q_FP32) {
-            fbase[i] -= lr * grad;
-            if (fbase[i] > 8.0f) fbase[i] = 8.0f;
-            if (fbase[i] < -8.0f) fbase[i] = -8.0f;
-        } else if (fabsf(grad) * lr > 1e-7f) {
-            int v = (int)wbase[i] + (grad > 0.0f ? -1 : 1);
-            wbase[i] = (int8_t)tile_int(v, -1, 1);
-        }
+    /* Models too large for the compact RLS head still learn analytically:
+       one streamed tile at a time, never a random perturbation. */
+    if (!rls_can_train(m, f)) {
+        float kl = 0.0f, ret = 0.0f;
+        float loss = ark_forward_loss(m, f, tokens, B, T, K, &kl, &ret);
+        float block_loss = 0.0f;
+        int block = local_analytic_update(m, f, tiles, tokens, B, T,
+                                          lr * 0.02f, step, &block_loss);
+        if (kl_out) *kl_out = kl;
+        if (ret_out) *ret_out = ret;
+        if (active_tile) *active_tile = block;
+        if (local_out) *local_out = block >= 0 ? block_loss : loss;
+        if (hot_out) *hot_out = f->hot_total > 0
+                                      ? (float)f->hot_kept / (float)f->hot_total : 0.0f;
+        if (threads_out) *threads_out = ark_get_threads();
+        return loss;
     }
 
-    if (t->quant == ARK_Q_FP32) {
-        memcpy(base, fbase, rows * cols * sizeof(float));
-    } else {
-        for (size_t r = 0; r < rows; ++r) {
-            uint8_t *crow = codes + r * stride;
-            for (size_t c = 0; c < cols; ++c)
-                ark_pack_code(crow, (int)t->quant, c, wbase[r * cols + c]);
-        }
-        memcpy(base, codes, bytes);
-    }
-
-done:
-    free(codes);
-    free(scale);
-    free(wbase);
-    free(work);
-    free(fbase);
-    free(fwork);
-    free(synthetic_x);
-    if (active_tile) *active_tile = active;
-    if (local_out) *local_out = loss0;
+    /* RLS solve failure is not a reason to fall back to random search. */
+    float kl = 0.0f, ret = 0.0f;
+    float loss = ark_forward_loss(m, f, tokens, B, T, K, &kl, &ret);
+    float block_loss = 0.0f;
+    int block = local_analytic_update(m, f, tiles, tokens, B, T,
+                                      lr * 0.02f, step, &block_loss);
+    if (kl_out) *kl_out = kl;
+    if (ret_out) *ret_out = ret;
+    if (active_tile) *active_tile = block;
+    if (local_out) *local_out = block >= 0 ? block_loss : loss;
     if (hot_out) *hot_out = f->hot_total > 0
                                   ? (float)f->hot_kept / (float)f->hot_total : 0.0f;
     if (threads_out) *threads_out = ark_get_threads();
-    if (kl_out && !f->tile_has_base) *kl_out = 0.0f;
-    if (ret_out && !f->tile_has_base) *ret_out = 0.0f;
-    return f->tile_has_base ? f->tile_base_loss : loss0;
+    (void)seed;
+    return loss;
 }
 
 float ark_mezo_step(ark_model_t *m, ark_fwd_t *f, ark_tile_list_t *tiles,

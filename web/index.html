@@ -233,23 +233,30 @@
       <div class="empty-state" id="chatEmpty">
         <div class="empty-orb">✦</div>
         <h3>Pick a model to chat</h3>
-        <p>You can test a model while it trains or while it is paused. X-Ray shows which prompt tokens stayed in the exact KV cache and which were folded.</p>
+        <p>Chat while a model trains or after it finishes. Every reply is a bubble; open the per-message Ark X-Ray to see which prompt tokens stayed exact and which were folded.</p>
       </div>
 
       <div class="chat-layout" id="chatWorkspace" hidden>
         <div class="card chat-card">
-          <div class="chat-controls">
-            <label>Max tokens<input type="number" id="chatMax" value="48" min="1" max="512"></label>
-            <label>Temperature<input type="range" id="chatTemp" min="0.1" max="1.8" step="0.1" value="0.6"><output id="chatTempOut">0.6</output></label>
-            <label>Top-k<input type="range" id="chatTopK" min="1" max="200" step="1" value="20"><output id="chatTopKOut">20</output></label>
-            <label class="xray-toggle"><input type="checkbox" id="xrayToggle" checked> Live Ark X-Ray</label>
-            <label>Chat context
-              <select id="chatCtx">
-                <option value="4096">4,096 tokens</option>
-                <option value="16384">16,384 tokens</option>
-                <option value="65536">65,536 tokens</option>
-              </select>
-            </label>
+          <details class="chat-settings">
+            <summary>Generation settings <span>max tokens · temperature · X-Ray</span></summary>
+            <div class="chat-controls">
+              <label>Max tokens<input type="number" id="chatMax" value="48" min="1" max="512"></label>
+              <label>Temperature<input type="range" id="chatTemp" min="0.1" max="1.8" step="0.1" value="0.6"><output id="chatTempOut">0.6</output></label>
+              <label>Top-k<input type="range" id="chatTopK" min="1" max="200" step="1" value="20"><output id="chatTopKOut">20</output></label>
+              <label class="xray-toggle"><input type="checkbox" id="xrayToggle" checked> Live Ark X-Ray</label>
+              <label>Chat context
+                <select id="chatCtx">
+                  <option value="4096">4,096 tokens</option>
+                  <option value="16384">16,384 tokens</option>
+                  <option value="65536">65,536 tokens</option>
+                </select>
+              </label>
+            </div>
+          </details>
+
+          <div class="chat-feed" id="chatFeed">
+            <div class="feed-empty"><b>Start a conversation</b><span>Ask a question, say hello, or continue a story. Replies stream through the folded Ark stack.</span></div>
           </div>
 
           <div class="readiness" id="chatReadiness">
@@ -260,19 +267,16 @@
           </div>
 
           <div class="prompt-box">
-            <textarea id="chatPrompt" placeholder="Ask your model something. Keep prompts close to what it learned." spellcheck="false">The lantern keeper</textarea>
+            <textarea id="chatPrompt" placeholder="Ask your model something, or say hello." spellcheck="false">Hello!</textarea>
             <div class="prompt-foot">
               <div class="examples">
-                <button class="chip" data-example="The lantern keeper" type="button">continue a story</button>
-                <button class="chip" data-example="If it is raining, then" type="button">logic</button>
-                <button class="chip" data-example="A map does not have to" type="button">explain</button>
+                <button class="chip" data-example="Hello!" type="button">hello</button>
+                <button class="chip" data-example="Who are you?" type="button">who are you</button>
+                <button class="chip" data-example="Explain photosynthesis" type="button">explain</button>
+                <button class="chip" data-example="The lantern keeper" type="button">story</button>
               </div>
-              <button class="btn primary" id="sendBtn" type="button">Generate</button>
+              <button class="btn primary" id="sendBtn" type="button">Send</button>
             </div>
-          </div>
-
-          <div class="response" id="response">
-            <div class="response-empty">Select a model and generate. The X-Ray view colors every prompt token by its routing decision.</div>
           </div>
         </div>
 
@@ -363,7 +367,7 @@
               </div>
             </div>
             <div><label>Active loop hops</label><b id="hopsVal">—</b></div>
-            <div><label>Hot neurons / tile MeZO</label><b id="tileVal">—</b></div>
+            <div><label>Hot neurons / analytic tile</label><b id="tileVal">—</b></div>
             <div><label>Compute threads</label><b id="threadsVal">—</b></div>
             <div><label>Context window</label><b id="ctxVal">—</b></div>
           </div>

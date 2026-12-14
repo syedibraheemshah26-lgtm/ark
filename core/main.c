@@ -196,7 +196,7 @@ int ark_cmd_info(int argc, char **argv)
            ",\"loops_capacity\":%u,\"cur_loops\":%u,\"cur_ctx\":%u"
            ",\"vocab\":%u,\"quant\":\"%s\",\"retention_target\":%.4f"
            ",\"train_steps\":%" PRIu64 ",\"train_tokens\":%" PRIu64
-           ",\"tile_mezo\":1,\"mezo_k\":%d,\"tile_refresh\":%d"
+           ",\"tile_mezo\":0,\"trainer\":\"rls_local\",\"mezo_k\":%d,\"tile_refresh\":%d"
            ",\"hot_sparsity\":%.2f,\"default_hops\":%d,\"max_active_hops\":%d"
            ",\"threads\":%d}\n",
            path, bytes, phys, phys * m.hdr.n_loops_max,
@@ -448,7 +448,8 @@ int ark_cmd_train(int argc, char **argv)
            ",\"start_step\":%" PRIu64 ",\"batch\":%d,\"ctx\":%d,\"loops\":%d"
            ",\"lr\":%.6f,\"ram_mb\":%.1f,\"tiles\":%zu"
            ",\"physical_params\":%" PRIu64 ",\"threads\":%d,\"hops\":%d"
-           ",\"tile_mezo\":1,\"mezo_k\":%d,\"tile_refresh\":%d,\"hot_keep\":%.2f"
+           ",\"tile_mezo\":0,\"trainer\":\"rls_local\",\"rls\":1"
+           ",\"local_analytic\":1,\"mezo_k\":%d,\"tile_refresh\":%d,\"hot_keep\":%.2f"
            ",\"cache_mb\":%d,\"tile_mb\":%.1f,\"gpu\":%d,\"gpu_backend\":\"%s\"}\n",
            model_path, steps, base_steps, B, T, loops, (double)lr, ark_rss_mb(),
            tiles.n, physical_params(&m), threads, hops, ARK_MEZO_K,
@@ -539,7 +540,7 @@ int ark_cmd_train(int argc, char **argv)
                ",\"disk_mb_s\":%.1f,\"lambda\":%.4f,\"tokens\":%" PRIu64
                ",\"elapsed\":%.2f,\"tile\":%d,\"local_loss\":%.6f"
                ",\"hot_pct\":%.4f,\"threads\":%d,\"hops\":%d"
-               ",\"cache_mb\":%d,\"cache_used_mb\":%.1f,\"cache_hits\":%llu"
+               ",\"trainer\":\"rls_local\",\"cache_mb\":%d,\"cache_used_mb\":%.1f,\"cache_hits\":%llu"
                ",\"cache_misses\":%llu,\"gpu\":%d}\n",
                gstep, (double)loss, (double)expf(loss > 20.0f ? 20.0f : loss),
                (double)kl, (double)ret, loops, T, ark_rss_mb(), tok_s, steps_s,

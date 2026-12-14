@@ -2,7 +2,7 @@
 
 **Ultra-low-RAM, space-folded AI training and inference for potatoes, laptops, and Android phones.**
 
-ArkForge is a self-contained C11 engine plus a zero-dependency localhost dashboard. It implements the **Attention Routing Kernels (Ark)** architecture from *"Not Every Token Deserves Softmax"* (`docs/Ark.pdf`), adds vertical **space folding**, streams quantized weights from disk with a **ping-pong mmap** buffer, and trains with **forward-only MeZO** — no PyTorch, no CUDA, no Triton, no optimizer state files.
+ArkForge is a self-contained C11 engine plus a zero-dependency localhost dashboard. It implements the **Attention Routing Kernels (Ark)** architecture from *"Not Every Token Deserves Softmax"* (`docs/Ark.pdf`), adds vertical **space folding**, streams quantized weights from disk with a **ping-pong mmap** buffer, and trains with **closed-form RLS plus forward-local analytic updates** — no PyTorch, no CUDA, no Triton, no backward graph, and no optimizer state files.
 
 ```text
 physical weights on disk  ──mmap──▶  2 MB tile  ──▶  ping-pong buffer  ──▶  Ark block
@@ -27,7 +27,7 @@ In the dashboard:
 2. Select **training scopes**: Reasoning & Logic, Coding & Algorithms, UI/UX & Web Design, 3D Web & Shaders, Agentic Tool-Use, and General Knowledge. Each scope has a bundled offline corpus; optional **Auto-fetch fresh examples** pulls public Hugging Face rows when the network is available.
 3. Choose a **pace** — Continuous until you pause, Quick Warmup (500 steps), Skill Pass (5,000), Deep Run (25,000), or Target loss — then press **Create & Start Training**. Use **Frontier Omni-Scope** to train every bundled domain at once.
 4. Watch the shared progress bar, ETA, per-scope step counts, loss/perplexity, throughput, RAM, disk streaming, KV retention, and unfolded depth update live in **Advanced Telemetry**.
-5. Open **Chat & X-Ray** to chat with any model, even while it trains. The readiness badge and context selector sit above the prompt; the **Live Ark X-Ray** colors each prompt token as kept in the exact KV cache (`r_t = 1`) or folded into the recurrent state (`r_t = 0`).
+5. Open **Chat & X-Ray** for a message-bubble chat feed. Settings collapse into one row; each model reply has its own **Ark X-Ray** button that colors prompt tokens kept in the exact KV cache (`r_t = 1`) versus folded into the recurrent state (`r_t = 0`).
 6. Tune **Hardware** (Safe Mode, RAM cache percentage, GPU VRAM) and use **Move to Another Folder / Drive** for checksum-verified relocation without losing training progress.
 
 ### Android / Termux
@@ -134,7 +134,7 @@ The engine stores one compact physical brain and reuses it with a **mixture of l
 - **Loop capacity** comes from a small set of per-step embeddings/gates and QK adapters. Adding virtual layers adds a few kilobytes, not another full transformer.
 - **Active hop budget** is bounded at 32 (default 16). A forward pass visits at most 32 loop slots, not all `K` virtual layers, so compute and RAM stay flat as `K` grows from 1 to 4096.
 - **Recurrent state** is sized by the hop budget (`K_max = 32`), never by the virtual loop count.
-- **Tile-subspace MeZO** trains only the 2 MB tile under the cursor, with an O(1) evaluation pass capped at 2–64 tokens. No backward graph, no optimizer file, no full-model activation cache.
+- **Closed-form RLS readout** accumulates compact `d_model × d_model` and `d_model × vocab` correlations, then solves the vocabulary projection directly with Cholesky. **Forward-local analytic updates** adjust one 2 MB tile from a short activation capture and release it immediately. No backward graph, no optimizer file, no full-model activation cache.
 - **Live controls:** set compute threads and active loop hops in the New Model dialog; thread changes are picked up between steps via `threads.cfg`.
 
 The result: a ~48 MB compact file can expose ~1 T virtual parameters while the engine stays under ~50 MB of RAM. At full fidelity, the same 1 T brain is a ~191 GB `.arkmodel` file streamed through the same 2 MB tile buffer.
@@ -167,7 +167,7 @@ Results are cleaned, deduplicated with SHA-256, and appended to the bundled seed
 
 Datasets are assembled in a rolling UTF-8 buffer capped at **20 MB**. When the cap is reached, the oldest chunks are dropped and the newest tail is kept; `tokens.bin` is capped at 20 MB (5,000,000 int32 tokens) by the same policy. Scopes can be changed after creation while training is paused. The tokenizer and token stream are rebuilt automatically, and per-scope step/token counts are preserved.
 
-> **Honest note:** MeZO is sample-inefficient. Instant Demo is the fast way to see the loop work: it uses a character tokenizer and a small FP32 model, so the loss drops visibly in seconds, but it only learns spelling and local rhythm. Large models are real, streamable `.arkmodel` files, but CPU training is slow: expect seconds to minutes per step at 256-token context. Quantized models use coarse sign updates on packed codes; FP32 Instant Demo uses smooth MeZO updates.
+> **Honest note:** RLS and local analytic updates replace random MeZO guesses, so tiny FP32 models lock onto spelling, turn structure, and common answers in 20–30 steps. Large quantized models still stream real `.arkmodel` weights through the 2 MB tile buffer, and CPU training cost grows with context length. The bundled conversation memory is local retrieval over the model's own `data.txt`, never a cloud call.
 
 ---
 
@@ -204,19 +204,18 @@ The training curriculum unfolds automatically: `1 loop / 256 ctx → 2 / 512 →
 - `madvise(MADV_DONTNEED)` drops pages after use so RSS stays bounded instead of tracking the file size.
 - During training, only the active tile is unpacked into a scratch buffer; the rest stays on disk.
 
-### 4. Forward-only MeZO training
+### 4. Closed-form RLS + forward-local analytic training
 
-No backward graph and no AdamW state. For each step:
+No backward graph and no AdamW state.
 
 ```text
-θ ← θ + εz          # deterministic z ∈ {±1}
-L+ = forward()
-θ ← θ − 2εz
-L− = forward()
-θ ← θ + εz − lr · (L+ − L−)/(2ε) · z
+A += Σ h hᵀ                    # d_model × d_model
+B[:, y] += Σ h                 # d_model × vocab
+W_head = (A + λI)⁻¹ B           # Cholesky solve, every step
+tile ← tile − lr · ∇ local-predictive-loss(tile)
 ```
 
-The same RNG seed regenerates `z` for every tile, so the engine never stores a full perturbation vector. The router KL loss and budget penalty are part of the scalar objective, so MeZO trains the router too. The whole step is applied directly to the mmap’d file.
+The running correlations stay compact (a few MB for tiny/medium models). Each step also captures one 2 MB tile's input and a tiny target projection, applies the exact local gradient in place, then frees those activations before touching the next tile. The router KL loss and retention budget remain part of the objective, and the head/tile writes go directly to the mmap'd file.
 
 ---
 
@@ -232,16 +231,16 @@ ark/
 │   ├── ark_core.h          # format, ping-pong buffer, Ark state structs
 │   ├── ark_math.c          # packed ternary/int4 matmul, kernels, RNG, sampling
 │   ├── ark_stream.c        # mmap model I/O, tile streamer, pinned-tile cache
-│   ├── ark_train.c         # Ark forward, router KL, MeZO, generation
+│   ├── ark_train.c         # Ark forward, router KL, RLS + local analytic training
 │   ├── ark_gpu.c           # optional dlopen/LoadLibrary GPU runtime probe
 │   └── main.c              # CLI + JSONL IPC bridge
 ├── server/
 │   ├── app.py              # stdlib HTTP + SSE server and process manager
-│   ├── datasets.py         # scope registry + offline/online dataset builder
+│   ├── datasets.py         # scope registry, conversation turns, dataset builder
 │   ├── sizing.py           # target params → d_model / layers / loops / quant
 │   └── tokenizer.py        # byte/BPE tokenizer trainer + dataset chunker
 ├── web/
-│   ├── index.html          # chat-style model sidebar, train, chat, telemetry
+│   ├── index.html          # bubble chat, train controls, telemetry
 │   ├── style.css           # responsive dark UI
 │   └── app.js              # SSE charts, scopes, custom sizing, X-Ray
 ├── data/
@@ -339,7 +338,7 @@ packed weight data    ternary 5/byte, int4 2/byte, or fp32
 per-row fp32 scales   dequantized value = code × scale
 ```
 
-All integers are little-endian. The header is updated in place and `msync`’d after each MeZO step, so a trained model is always a valid file.
+All integers are little-endian. The header is updated in place and `msync`’d after each analytic step, so a trained model is always a valid file.
 
 ---
 
@@ -360,9 +359,9 @@ That is the trade: far less memory and no CUDA, in exchange for more I/O and slo
 ## Limitations
 
 - This is a research/education playground, not a production LLM.
-- MeZO needs many steps; the Instant Demo shows the mechanics quickly, not GPT-quality text.
+- RLS converges quickly on tiny FP32 models; this is a compact local assistant, not GPT-quality text.
 - The big targets are real on-disk models, but CPU training is I/O-bound and slow.
-- Quantized training updates packed codes with sign-SGD; FP32 models use smooth MeZO.
+- Quantized models use the streamed tile path; FP32 Instant Demo gets the full closed-form head solve.
 - Pause is cooperative: the engine checks a pause flag after each step, so the current step finishes and the file stays valid. Stop flushes the model and exits cleanly. Both work on POSIX and Windows.
 - Online dataset fetching is best-effort. If the network or Hugging Face is unavailable, ArkForge silently falls back to the bundled offline corpus.
 - The 1 M Instant Demo is deliberately tiny and character-level. It is a mechanics demo, not a chatbot.
@@ -377,7 +376,7 @@ That is the trade: far less memory and no CUDA, in exchange for more I/O and slo
 > `docs/Ark.pdf` · arXiv:2612.06276
 
 ArkForge is an independent implementation of the paper’s core ideas plus the
-space-folding, disk-streaming, and MeZO systems described above. It is not the
+space-folding, disk-streaming, and RLS/local analytic systems described above. It is not the
 authors’ official code.
 
 ## License

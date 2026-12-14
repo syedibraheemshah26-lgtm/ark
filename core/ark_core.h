@@ -14,7 +14,7 @@
 #include <string.h>
 #include <math.h>
 
-#define ARK_VERSION "1.5.0"
+#define ARK_VERSION "1.6.0"
 #define ARK_MAGIC "ARKMDL01"
 #define ARK_MAX_TENSORS 2048
 #define ARK_NAME_LEN 32
@@ -278,6 +278,7 @@ typedef struct {
 
     float   *x, *h, *q, *k, *v, *qlin, *klin;
     float   *attn, *tmp, *ff1, *ff3, *logits;
+    float   *ctx_trace; /* running token-embedding context for the readout */
     float   *qexp, *kexp, *qphi, *kphi, *num_lin, *num_exp;
     float   *lora_tmp, *lora_q, *lora_k;
     float   *lora_adapt;
@@ -293,6 +294,8 @@ typedef struct {
     float    tile_base_loss;
     int      tile_has_base;
 
+    int      prev_token;
+    int      prev_token2;
     int      step_retained;
     int      step_total;
     long long retained_total;

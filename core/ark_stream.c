@@ -315,7 +315,7 @@ int ark_model_flush(ark_model_t *m)
     if (m->writable) memcpy(m->map, &m->hdr, sizeof(m->hdr));
 #if defined(ARK_HAVE_MMAP)
     /* Only the header changes per step; syncing the whole multi-hundred-MB
-     * mapping would turn every MeZO step into a full-file writeback. */
+     * mapping would turn every training step into a full-file writeback. */
     if (m->writable) {
         size_t pg = (size_t)sysconf(_SC_PAGESIZE);
         if (pg == 0) pg = 4096;
@@ -639,7 +639,7 @@ int ark_model_create(const char *path, ark_header_t *hdr, int verbose)
 }
 
 /* ------------------------------------------------------------------ */
-/* Tile list for MeZO                                                  */
+/* Tile list for analytic streaming updates                            */
 /* ------------------------------------------------------------------ */
 
 static int tile_priority(const char *name)

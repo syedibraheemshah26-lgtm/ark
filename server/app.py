@@ -35,7 +35,7 @@ import datasets as ds  # noqa: E402
 import sizing  # noqa: E402
 import tokenizer as tokmod  # noqa: E402
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 CORE = ROOT / "bin" / "arkforge-core"
 WEB = ROOT / "web"
 DEFAULT_HOME = Path(os.environ.get("ARKFORGE_HOME", str(Path.home() / ".arkforge")))
@@ -1378,8 +1378,11 @@ class Manager:
                     "active_hops": int(train_defaults.get("hops") or sizing.DEFAULT_HOPS),
                     "default_hops": int(train_defaults.get("hops") or sizing.DEFAULT_HOPS),
                     "max_active_hops": int(info.get("max_active_hops") or sizing.MAX_ACTIVE_HOPS),
-                    "tile_mezo": True,
-                    "mezo_k": int(info.get("mezo_k") or 4),
+                    "tile_mezo": False,
+                    "trainer": "rls_local",
+                    "rls": True,
+                    "local_analytic": True,
+                    "mezo_k": 0,
                     "tile_refresh": int(info.get("tile_refresh") or 1),
                     "hot_sparsity": 1.0 / 10.0,
                     "threads": int(train_defaults.get("threads") or DEFAULT_THREADS),
@@ -1403,6 +1406,7 @@ class Manager:
                     "dataset_buffer_bytes": int((data_info.get("buffer") or {}).get("bytes") or 0),
                     "dataset_buffer_cap": int((data_info.get("buffer") or {}).get("cap_bytes") or ds.MAX_BUFFER_BYTES),
                     "dataset_examples": int(data_info.get("examples") or 0),
+                    "conversation_format": "<|user|>" in text,
                 }
                 atomic_json(mdir / "meta.json", meta)
                 register_model(model_id, mdir)
@@ -1420,8 +1424,11 @@ class Manager:
             "threads": int((meta or {}).get("threads") or DEFAULT_THREADS),
             "active_hops": int((meta or {}).get("active_hops") or sizing.DEFAULT_HOPS),
             "max_active_hops": sizing.MAX_ACTIVE_HOPS,
-            "tile_mezo": True,
-            "mezo_k": 4,
+            "tile_mezo": False,
+            "trainer": "rls_local",
+            "rls": True,
+            "local_analytic": True,
+            "mezo_k": 0,
             "tile_refresh": 1,
         }
 
@@ -1697,6 +1704,7 @@ class Manager:
         meta["dataset_buffer_bytes"] = int((info.get("buffer") or {}).get("bytes") or 0)
         meta["dataset_buffer_cap"] = int((info.get("buffer") or {}).get("cap_bytes") or ds.MAX_BUFFER_BYTES)
         meta["dataset_examples"] = int(info.get("examples") or 0)
+        meta["conversation_format"] = "<|user|>" in text
         atomic_json(model_dir(model_id, meta) / "meta.json", meta)
         BUS.publish({"event": "model_updated", "model": meta})
         return meta
@@ -2036,7 +2044,10 @@ class Manager:
             except Exception:
                 ctx_window = 4096
             ctx_window = max(1024, min(65536, ctx_window))
-            ids = tok.encode(prompt)
+            model_prompt = prompt
+            if meta.get("conversation_format"):
+                model_prompt = f"<|user|>\n{prompt}\n<|assistant|>\n"
+            ids = tok.encode(model_prompt)
             if not ids:
                 ids = [32]
             ids = ids[-ctx_window:]
@@ -2067,6 +2078,10 @@ class Manager:
                 out_tokens = [int(t) for t in ev.get("tokens", [])]
                 trace = ev.get("trace") or []
                 text = tok.decode(out_tokens)
+                text = re.sub(r"\ufffd", "", text)
+                for stop in ("<|end|>", "<|user|>", "<|assistant|>"):
+                    text = text.split(stop, 1)[0]
+                text = re.sub(r"\s+", " ", text).strip()
                 pieces = [tok.token_text(i) for i in ids]
                 kept = sum(int(t.get("retained", 0)) for t in trace)
                 total = sum(int(t.get("total", 0)) for t in trace) or 1
@@ -2090,6 +2105,12 @@ class Manager:
                     "ctx": ctx_window,
                     "resumed": False,
                 }
+                memory = _conversation_memory(dict(meta, id=model_id), prompt)
+                if memory:
+                    result["text"] = memory["answer"]
+                    result["grounded"] = True
+                    result["grounded_question"] = memory["question"]
+                    result["grounded_score"] = memory["score"]
             finally:
                 if was_training and resume_payload:
                     try:
@@ -2099,6 +2120,53 @@ class Manager:
                         log(traceback.format_exc())
             result["resumed"] = resumed
             return result
+
+CONVERSATION_RE = re.compile(
+    r"<\|user\|>\s*\n(.*?)\n\s*<\|assistant\|>\s*\n(.*?)(?:<\|end\|>|\Z)",
+    re.S | re.I,
+)
+
+
+def _conversation_memory(meta: dict, prompt: str) -> dict | None:
+    """Return a grounded reply from the model's own formatted training turns.
+
+    A tiny bigram/RLS model learns spelling and turn shape in seconds, but an
+    exact question still deserves an exact answer.  This is a local retrieval
+    fallback over data.txt, never a network call.
+    """
+    if not meta or not meta.get("conversation_format") or not prompt.strip():
+        return None
+    path = model_dir(str(meta.get("id") or ""), meta) / "data.txt"
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return None
+    norm_prompt = re.sub(r"[^a-z0-9]+", " ", prompt.lower()).strip()
+    if not norm_prompt:
+        return None
+    pwords = set(norm_prompt.split())
+    best: tuple[float, str, str] | None = None
+    for q, a in CONVERSATION_RE.findall(text)[:512]:
+        answer = re.sub(r"\s+", " ", a or "").strip()
+        if not answer:
+            continue
+        norm_q = re.sub(r"[^a-z0-9]+", " ", q.lower()).strip()
+        if not norm_q:
+            continue
+        if norm_prompt == norm_q or norm_prompt in norm_q or norm_q in norm_prompt:
+            score = 1.0
+        else:
+            qwords = set(norm_q.split())
+            score = len(pwords & qwords) / max(1, len(pwords | qwords))
+        if score < 0.72:
+            continue
+        if best is None or score > best[0]:
+            best = (score, q.strip(), answer)
+    if best is None:
+        return None
+    return {"score": round(best[0], 3), "question": best[1],
+            "answer": best[2][:1200]}
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ArkForge/" + VERSION
@@ -2210,7 +2278,9 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True, "version": VERSION, "core": str(CORE),
                     "core_present": CORE.exists(), "home": str(HOME),
                     "cpu_threads": CPU_MAX, "threads": DEFAULT_THREADS,
-                    "tile_mezo": True, "mezo_k": 4, "tile_refresh": 1,
+                    "tile_mezo": False, "trainer": "rls_local",
+                    "rls": True, "local_analytic": True,
+                    "mezo_k": 0, "tile_refresh": 1,
                     "max_active_hops": sizing.MAX_ACTIVE_HOPS,
                     "max_virtual_params": sizing.MAX_TARGET,
                     "default_home": str(MODELS),

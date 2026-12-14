@@ -23,6 +23,8 @@
     ws: "train",
     series: { step: [], loss: [], speed: [], ram: [], disk: [], ret: [] },
     lastChat: null,
+    chatLog: [],
+    chatModelId: null,
     busy: false,
     newTarget: 1_000_000,
     newScopes: ["general_knowledge"],
@@ -1126,44 +1128,94 @@
   // ---------------------------------------------------------------- chat
   function renderChatMeta(m) {
     $("#sendBtn").disabled = !m;
+    if (!m) { S.chatModelId = null; S.chatLog = []; renderFeed(); }
+    else if (S.chatModelId !== m.id) {
+      S.chatModelId = m.id;
+      S.chatLog = [];
+      S.lastChat = null;
+      renderFeed();
+    }
     renderReadiness(m);
   }
 
-  function renderChat(res) {
-    const wrap = document.createElement("div");
-    wrap.className = "answer-block";
-    const p = document.createElement("div");
-    p.className = "answer-prompt";
-    p.textContent = "prompt · " + (res.prompt || "");
-    const t = document.createElement("div");
-    t.className = "answer-text";
-    t.textContent = res.text || "(no tokens generated)";
-    const stats = document.createElement("div");
-    stats.className = "answer-stats";
-    stats.innerHTML = `<span><b>${res.tokens.length}</b> tokens</span>
-      <span><b>${fmtPct(res.retention)}</b> routes kept</span>
-      <span><b>${res.loops}×</b> folded depth</span>
-      <span><b>${(Number(res.ram_mb) || 0).toFixed(1)} MB</b> engine RAM</span>`;
-    wrap.append(p, t, stats);
-    if ($("#xrayToggle").checked) {
-      const chips = document.createElement("div");
-      chips.className = "xray-prompt";
-      chips.style.marginTop = "10px";
-      (res.prompt_pieces || []).forEach((piece, i) => {
-        const tr = (res.trace || [])[i] || { retained: 0, total: 1 };
-        const frac = tr.total > 0 ? tr.retained / tr.total : 0;
-        const state = frac >= 0.5 ? "kept" : (frac > 0 ? "mixed" : "folded");
-        const span = document.createElement("span");
-        span.className = "tok " + (piece && piece.trim() ? state : "space");
-        span.textContent = piece && piece.trim() ? piece : (piece || "·");
-        span.title = `kept ${tr.retained}/${tr.total} layer-groups`;
-        chips.appendChild(span);
-      });
-      wrap.appendChild(chips);
+  function xrayChips(res) {
+    const box = document.createElement("div");
+    box.className = "msg-xray";
+    box.hidden = !$("#xrayToggle").checked;
+    (res.prompt_pieces || []).forEach((piece, i) => {
+      const tr = (res.trace || [])[i] || { retained: 0, total: 1 };
+      const frac = tr.total > 0 ? tr.retained / tr.total : 0;
+      const state = frac >= 0.5 ? "kept" : (frac > 0 ? "mixed" : "folded");
+      const span = document.createElement("span");
+      span.className = "tok " + (piece && piece.trim() ? state : "space");
+      span.textContent = piece && piece.trim() ? piece : (piece || "·");
+      span.title = `kept ${tr.retained}/${tr.total} layer-groups`;
+      box.appendChild(span);
+    });
+    return box;
+  }
+
+  function renderFeed() {
+    const feed = $("#chatFeed");
+    if (!feed) return;
+    feed.innerHTML = "";
+    if (!S.chatLog.length) {
+      feed.innerHTML = `<div class="feed-empty"><b>Start a conversation</b><span>Ask a question, say hello, or continue a story. Replies stream through the folded Ark stack.</span></div>`;
+      return;
     }
-    $("#response").innerHTML = "";
-    $("#response").appendChild(wrap);
-    renderXray(res);
+    S.chatLog.forEach((res) => {
+      const user = document.createElement("div");
+      user.className = "msg user";
+      const ub = document.createElement("div");
+      ub.className = "bubble user-bubble";
+      ub.textContent = res.prompt || "";
+      user.appendChild(ub);
+      feed.appendChild(user);
+
+      const model = document.createElement("div");
+      model.className = "msg model";
+      const mb = document.createElement("div");
+      mb.className = "bubble model-bubble";
+      const txt = document.createElement("div");
+      txt.className = "bubble-text";
+      txt.textContent = res.text || "(no tokens generated)";
+      mb.appendChild(txt);
+
+      const meta = document.createElement("div");
+      meta.className = "bubble-meta";
+      meta.innerHTML = `<span><b>${(res.tokens || []).length}</b> tokens</span>
+        <span><b>${fmtPct(res.retention)}</b> kept</span>
+        <span><b>${res.loops || 1}×</b> depth</span>
+        <span><b>${(Number(res.ram_mb) || 0).toFixed(1)} MB</b> RAM</span>`;
+      if (res.grounded) {
+        const g = document.createElement("span");
+        g.className = "grounded-badge";
+        g.textContent = "grounded memory";
+        meta.appendChild(g);
+      }
+      mb.appendChild(meta);
+
+      const chips = xrayChips(res);
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "xray-message-btn";
+      toggle.textContent = "Ark X-Ray";
+      toggle.addEventListener("click", () => { chips.hidden = !chips.hidden; });
+      mb.append(toggle, chips);
+
+      model.appendChild(mb);
+      feed.appendChild(model);
+    });
+    feed.scrollTop = feed.scrollHeight;
+    const last = S.chatLog[S.chatLog.length - 1];
+    if (last) renderXray(last);
+  }
+
+  function renderChat(res) {
+    if (!res) return;
+    const last = S.chatLog[S.chatLog.length - 1];
+    if (last !== res) S.chatLog.push(res);
+    renderFeed();
   }
 
   function renderXray(res) {
@@ -1196,10 +1248,17 @@
 
   async function sendChat() {
     if (!S.selected) { toast("Pick a model first", "error"); return; }
-    const prompt = $("#chatPrompt").value;
+    const prompt = $("#chatPrompt").value.trim();
+    if (!prompt) { toast("Write a message first", "error"); return; }
     const btn = $("#sendBtn");
     btn.disabled = true;
-    $("#response").innerHTML = `<div class="response-empty"><span class="typing">generating through the folded stack…</span></div>`;
+    const feed = $("#chatFeed");
+    if (feed && !S.chatLog.length) feed.innerHTML = "";
+    const typing = document.createElement("div");
+    typing.className = "msg model typing-msg";
+    typing.innerHTML = `<div class="bubble model-bubble"><span class="typing">generating through the folded stack…</span></div>`;
+    feed.appendChild(typing);
+    feed.scrollTop = feed.scrollHeight;
     try {
       const res = await api("/api/chat", {
         method: "POST",
@@ -1212,24 +1271,31 @@
         }),
       });
       S.lastChat = res;
-      renderChat(res);
+      S.chatLog.push(res);
+      renderFeed();
+      $("#chatPrompt").value = "";
       if (res.paused_for_chat) {
         toast(res.resumed ? "Training paused for chat · auto-resumed" : "Training paused for chat", res.resumed ? "ok" : "error");
       }
       if (res.readiness) { S.selected.readiness = res.readiness; renderReadiness(S.selected); }
     } catch (e) {
-      $("#response").innerHTML = `<div class="response-empty">${esc(e.message)}</div>`;
+      typing.remove();
+      const err = document.createElement("div");
+      err.className = "msg model";
+      err.innerHTML = `<div class="bubble model-bubble error-bubble">${esc(e.message)}</div>`;
+      feed.appendChild(err);
+      feed.scrollTop = feed.scrollHeight;
       toast(e.message, "error");
     } finally { btn.disabled = false; }
   }
   $("#sendBtn").addEventListener("click", sendChat);
   $("#chatPrompt").addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); sendChat(); }
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
   });
   $("#chatTemp").addEventListener("input", () => { $("#chatTempOut").textContent = (+$("#chatTemp").value).toFixed(1); });
   $("#chatTopK").addEventListener("input", () => { $("#chatTopKOut").textContent = $("#chatTopK").value; });
   $$(".examples .chip").forEach((b) => b.addEventListener("click", () => { $("#chatPrompt").value = b.dataset.example; $("#chatPrompt").focus(); }));
-  $("#xrayToggle").addEventListener("change", () => { if (S.lastChat) renderChat(S.lastChat); else renderXray(null); });
+  $("#xrayToggle").addEventListener("change", () => { renderFeed(); if (S.lastChat) renderXray(S.lastChat); else renderXray(null); });
 
   async function quickWarmup() {
     if (!S.selected) return;
@@ -1475,7 +1541,7 @@
     $("#compression").textContent = `1 : ${ratio.toFixed(ratio > 10 ? 0 : 1)}`;
     $("#ctxVal").textContent = `${ev.ctx || 0} tok`;
     $("#hopsVal").textContent = `${ev.hops || m.active_hops || 1} active`;
-    $("#tileVal").textContent = `tile ${ev.tile ?? "—"} · K${ev.mezo_k || 4}`;
+    $("#tileVal").textContent = `tile ${ev.tile ?? "—"} · ${ev.trainer === "rls_local" ? "RLS" : "local"}`;
     $("#threadsVal").textContent = `${ev.threads || m.threads || 1} threads`;
     $$("#telemetryLadder span").forEach((s) => s.classList.toggle("active", +s.dataset.k === Number(ev.loops || 1)));
 

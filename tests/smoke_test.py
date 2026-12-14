@@ -206,6 +206,8 @@ def main() -> int:
         assert 3_500_000 <= meta["virtual_params"] <= 6_500_000, meta
         assert meta["disk_bytes"] > 1024
         assert meta["dataset_tokens"] > 100
+        assert meta["trainer"] == "rls_local" and meta["rls"] is True
+        assert meta["conversation_format"] is True
         assert 0 < meta["dataset_buffer_bytes"] <= meta["dataset_buffer_cap"] == ds.MAX_BUFFER_BYTES
         assert meta["dataset_examples"] >= 4
         assert meta["online"] is False
@@ -352,24 +354,41 @@ def main() -> int:
         })
         assert tiny["dataset_tokens"] > 100, tiny
         jreq(base + "/api/train/start", "POST", {
-            "id": tiny["id"], "mode": "continuous", "steps": 20, "ctx": 64,
+            "id": tiny["id"], "mode": "continuous", "steps": 10, "ctx": 64,
+            "loops": 1, "batch": 1, "lr": 0.02, "stage_steps": 100,
+            "threads": 4, "hops": 16,
+        })
+        tiny_mid = wait_status(base, tiny["id"], {"completed"})
+        assert int(tiny_mid["steps"]) == 10, tiny_mid
+        mid_loss = float(tiny_mid.get("loss") or 0)
+        assert math.isfinite(mid_loss) and 0 < mid_loss < 3.4, tiny_mid
+        jreq(base + "/api/train/resume", "POST", {
+            "id": tiny["id"], "mode": "continuous", "steps": 10, "ctx": 64,
             "loops": 1, "batch": 1, "lr": 0.02, "stage_steps": 100,
             "threads": 4, "hops": 16,
         })
         tiny_done = wait_status(base, tiny["id"], {"completed"})
         assert int(tiny_done["steps"]) == 20, tiny_done
         tloss = float(tiny_done.get("loss") or 0)
-        assert math.isfinite(tloss) and tloss > 0, tiny_done
+        assert tloss < 3.4 and tloss <= mid_loss + 0.35, (mid_loss, tloss)
+        assert math.isfinite(tloss) and 0 < tloss < 3.4, tiny_done
         tiny_peak = float(tiny_done.get("peak_ram_mb") or 0)
         assert tiny_peak < 150, f"starter model RAM bound exceeded: {tiny_peak} MB"
         tiny_model = Path(home) / "models" / tiny["id"] / "model.arkmodel"
         assert tiny_model.exists() and tiny_model.stat().st_size == tiny_done["disk_bytes"]
+        tiny_data = (Path(home) / "models" / tiny["id"] / "data.txt").read_text(
+            encoding="utf-8", errors="ignore")
+        assert "<|user|>" in tiny_data and "<|assistant|>" in tiny_data
         tiny_chat = jreq(base + "/api/chat", "POST", {
-            "id": tiny["id"], "prompt": "The", "max_tokens": 8, "hops": 16,
+            "id": tiny["id"], "prompt": "Hello!", "max_tokens": 8, "hops": 16,
         })
         assert isinstance(tiny_chat.get("text"), str) and tiny_chat.get("tokens"), tiny_chat
-        print(f"✓ starter corpus: 20 steps · loss {tloss:.4f} · "
-              f"{tiny_peak:.1f} MB RAM · generated {len(tiny_chat['tokens'])} tokens")
+        assert "Hello" in tiny_chat["text"], tiny_chat
+        assert "\ufffd" not in tiny_chat["text"], tiny_chat
+        assert tiny_chat.get("grounded") is True, tiny_chat
+        print(f"✓ starter corpus: 10+10 analytic steps · loss "
+              f"{mid_loss:.4f} → {tloss:.4f} · {tiny_peak:.1f} MB RAM · "
+              f"clean greeting reply")
 
         # Frontier Omni-Scope, custom save folder, and elastic disk slider.
         custom_dir = Path(home) / "custom_models"

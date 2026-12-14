@@ -30,10 +30,10 @@ class ByteTokenizer:
         for i in ids:
             if 0 <= i < 256:
                 out.append(i)
-        return out.decode("utf-8", errors="replace")
+        return out.decode("utf-8", errors="ignore")
 
     def token_text(self, i: int) -> str:
-        return bytes([i]).decode("utf-8", errors="replace") if 0 <= i < 256 else ""
+        return bytes([i]).decode("utf-8", errors="ignore") if 0 <= i < 256 else ""
 
     def to_dict(self) -> dict:
         return {"kind": "byte", "vocab_size": 256, "merges": []}
@@ -185,11 +185,11 @@ class BPETokenizer:
         for i in ids:
             if 0 <= i < len(self._id_to_bytes):
                 out.extend(self._id_to_bytes[i])
-        return out.decode("utf-8", errors="replace")
+        return out.decode("utf-8", errors="ignore")
 
     def token_text(self, i: int) -> str:
         if 0 <= i < len(self._id_to_bytes):
-            return self._id_to_bytes[i].decode("utf-8", errors="replace")
+            return self._id_to_bytes[i].decode("utf-8", errors="ignore")
         return ""
 
     def to_dict(self) -> dict:
